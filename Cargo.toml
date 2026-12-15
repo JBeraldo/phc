@@ -1,0 +1,10 @@
+[package]
+name = "phc"
+version = "0.1.0"
+edition = "2024"
+description = "A small, strictly typed PHP subset compiler using QBE"
+license = "MIT"
+
+[[bin]]
+name = "phc"
+path = "src/main.rs"

@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Build QBE
+        run: |
+          curl -fsSL https://c9x.me/compile/release/qbe-1.2.tar.xz -o qbe.tar.xz
+          echo "a6d50eb952525a234bf76ba151861f73b7a382ac952d985f2b9af1df5368225d  qbe.tar.xz" | sha256sum -c -
+          mkdir qbe
+          tar -xJf qbe.tar.xz -C qbe --strip-components=1
+          make -C qbe
+      - name: Test
+        env:
+          PHC_QBE: ${{ github.workspace }}/qbe/qbe
+        run: cargo test

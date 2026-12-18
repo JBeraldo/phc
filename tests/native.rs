@@ -3,6 +3,174 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[test]
+fn interface_names_and_contracts_are_checked() {
+    let dir = TestDir::new();
+    let valid = dir.path("interface-valid.php");
+    fs::write(
+        &valid,
+        r#"<?php
+namespace A; interface I {public function get():int;}
+class Impl implements I {function get():int{return 7;} function secret():int{return 9;}}
+namespace B; use A\I; use A\Impl;
+function read(I $value):int{return $value->get();} echo read(new Impl());
+"#,
+    )
+    .unwrap();
+    let output = compile_and_run(&dir, &valid, "interface-valid");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"7");
+    for (name, source) in [
+        (
+            "unrelated",
+            r#"<?php namespace A; interface I {public function get():int;} class Impl implements I {function get():int{return 1;}} namespace B; use A\I; class Impl {function get():int{return 2;}} function read(I $x):int{return $x->get();} echo read(new Impl());"#,
+        ),
+        (
+            "contract",
+            r#"<?php interface I {public function get():int;} class Impl implements I {function get():int{return 1;} function secret():int{return 2;}} function read(I $x):int{return $x->secret();} echo read(new Impl());"#,
+        ),
+        (
+            "signature-namespaces",
+            r#"<?php namespace A; class X {} interface I {public function f(X $x):int;} namespace B; class X {} use A\I; class C implements I {function f(X $x):int{return 1;}}"#,
+        ),
+    ] {
+        let path = dir.path(&format!("{name}.php"));
+        fs::write(&path, source).unwrap();
+        let output = phc().arg("--emit-qbe").arg(path).output().unwrap();
+        assert!(!output.status.success(), "{name}: {output:?}");
+    }
+}
+
+#[test]
+fn constants_short_circuit_after_type_checking() {
+    let dir = TestDir::new();
+    let path = dir.path("short-constant.php");
+    fs::write(
+        &path,
+        "<?php const YES = true || (1 / 0 == 0); const NO = false && (1 / 0 == 0); echo YES, NO;",
+    )
+    .unwrap();
+    let output = compile_and_run(&dir, &path, "short-constant");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"1");
+    fs::write(&path, "<?php const BAD = true || 42; echo BAD;").unwrap();
+    assert!(
+        !phc()
+            .arg("--emit-qbe")
+            .arg(&path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn result_construction_requires_active_payload() {
+    let dir = TestDir::new();
+    let path = dir.path("bad-result.php");
+    for source in [
+        "<?php $r = ok<int,string>(null);",
+        "<?php function f(?int $x):Result<int,string>{return ok<int,string>($x);}",
+        "<?php $r = new Result<int,string>(true,1,\"error\");",
+        "<?php $r = new \\Result<int,string>(true,1,\"error\");",
+    ] {
+        fs::write(&path, source).unwrap();
+        let output = phc().arg("--emit-qbe").arg(&path).output().unwrap();
+        assert!(!output.status.success(), "accepted {source}");
+    }
+}
+
+#[test]
+fn result_specializations_follow_their_namespace() {
+    let dir = TestDir::new();
+    let path = dir.path("result-namespaces.php");
+    fs::write(
+        &path,
+        r#"<?php
+namespace A; function first():Result<int,string>{return ok<int,string>(7);}
+namespace B; function second():Result<int,string>{return ok<int,string>(8);}
+$a=\A\first(); $b=second(); echo $a->value ?? 0, $b->value ?? 0;
+"#,
+    )
+    .unwrap();
+    let output = compile_and_run(&dir, &path, "result-namespaces");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"78");
+}
+
+#[test]
+fn invalid_generic_syntax_is_rejected_even_when_unused() {
+    let dir = TestDir::new();
+    let path = dir.path("bad-generic.php");
+    for source in [
+        "<?php function f<T>(T $x):T{return +;} echo 1;",
+        "<?php function f<T>():int{return 1;} echo f<1+2>();",
+        "<?php function f<T>():int{return 1;} echo f<Missing>();",
+        "<?php class A { function f<T>(T $x):T{return $x;} } echo f<int>(1);",
+    ] {
+        fs::write(&path, source).unwrap();
+        let output = phc().arg("--emit-qbe").arg(&path).output().unwrap();
+        assert!(!output.status.success(), "accepted {source}");
+    }
+}
+
+#[test]
+fn generic_arguments_respect_type_case_and_constant_names() {
+    let dir = TestDir::new();
+    let path = dir.path("generic-cases.php");
+    fs::write(
+        &path,
+        "<?php const T=7; function f<T>(T $x):int{echo 0,T;return T;} echo f<INT>(1),f<int>(2);",
+    )
+    .unwrap();
+    let output = compile_and_run(&dir, &path, "generic-cases");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"077077");
+}
+
+#[test]
+fn nested_generic_types_expand_inside_collections_and_results() {
+    let dir = TestDir::new();
+    let path = dir.path("nested-generics.php");
+    fs::write(
+        &path,
+        r#"<?php
+class Box<T>{function __construct(public readonly T $value){}}
+function read(array<Box<Box<int>>> $xs):int{return $xs[0]->value->value;}
+function get(?Box<int> $item):int{$value=$item ?? new Box<int>(0); return $value->value;}
+$outer=new Box<Box<int>>(new Box<int>(7));
+$result=ok<Box<int>,string>(new Box<int>(8));
+echo read([$outer]), get($result->value);
+"#,
+    )
+    .unwrap();
+    let output = compile_and_run(&dir, &path, "nested-generics");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"78");
+}
+
+#[test]
+fn generic_specialization_preserves_property_names_and_imports() {
+    let dir = TestDir::new();
+    let path = dir.path("generic-context.php");
+    fs::write(
+        &path,
+        r#"<?php
+namespace Lib; function a():int{return 1;} function b():int{return 2;}
+namespace Demo; use function Lib\a as f;
+class Pair {function __construct(public readonly int $T, public readonly int $int){}}
+function read<T>(Pair $p):T {echo f(); return $p->T;}
+echo read<int>(new Pair(3,4));
+namespace Demo; use function Lib\b as f;
+"#,
+    )
+    .unwrap();
+    let output = compile_and_run(&dir, &path, "generic-context");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"13");
+}
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -11,7 +179,11 @@ impl TestDir {
             .duration_since(UNIX_EPOCH)
             .expect("clock before Unix epoch")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("phc-native-{}-{nonce}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "phc-native-{}-{nonce}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         fs::create_dir(&path).expect("create test directory");
         Self(path)
     }
@@ -51,7 +223,10 @@ fn compile_and_run(dir: &TestDir, source: &Path, name: &str) -> Output {
 #[test]
 fn all_examples_compile_and_run_natively() {
     let cases = [
+        ("generics.php", "2 1 1 failed"),
         ("add.php", "42"),
+        ("collections.php", "book available 42"),
+        ("interfaces.php", "7"),
         ("products.php", "Total: 42"),
         ("arrays.php", "17"),
         ("classes.php", "items: 3"),
@@ -59,6 +234,10 @@ fn all_examples_compile_and_run_natively() {
         ("loops.php", "18"),
         ("namespaces.php", "42"),
         ("typed.php", "positive=1; result=yes"),
+        (
+            "phase2.php",
+            "concat=hello world; equality=yes; short=yes; modulo=1; updates=8; loop=8; match=two; nullable=7/false/phc; coalesce=fallback; const=3; empty=0",
+        ),
     ];
     let dir = TestDir::new();
 
@@ -87,6 +266,11 @@ fn invalid_types_are_rejected() {
         "<?php class A {function __construct(public readonly int $n){}} $a=new A(1); $a->n=2;",
         "<?php function f(array<Missing> $xs): void {}",
         "<?php foreach (42 as $x) {echo $x;}",
+        "<?php enum A {case X;} enum B {case X;} function f(A $a):void{} f(B::X);",
+        "<?php class Node {function __construct(public readonly ?Node $next){}}",
+        "<?php class Unknown implements Missing {}",
+        "<?php $x=['a'=>1]; $x[0]=2;",
+        "<?php function f(?int $x):string{return $x ?? 'bad';}",
         "<?php $value = 1; $value = true;",
         "<?php function take(int $value): int { return $value; } echo take(true);",
         "<?php function invalid(): int { return true; }",
@@ -102,6 +286,48 @@ fn invalid_types_are_rejected() {
             .output()
             .expect("run phc");
         assert!(!output.status.success(), "invalid types compiled: {source}");
+    }
+}
+
+#[test]
+fn phase2_invalid_constructs_are_rejected() {
+    let cases = [
+        (
+            "match expressions require a default arm",
+            "<?php $value = match (1) { 1 => \"one\" };",
+        ),
+        (
+            "null cannot be passed to a non-nullable parameter",
+            "<?php function take(int $value): int { return $value; } echo take(null);",
+        ),
+        (
+            "nullable return cannot be used as a non-nullable return",
+            "<?php function invalid(): int { return null; }",
+        ),
+        (
+            "nullable boolean parameter rejects integers",
+            "<?php function take(?bool $value): ?bool { return $value; } echo take(1);",
+        ),
+        (
+            "nullable string return rejects integers",
+            "<?php function invalid(): ?string { return 1; }",
+        ),
+    ];
+    let dir = TestDir::new();
+
+    for (index, (description, source)) in cases.iter().enumerate() {
+        let source_path = dir.path(&format!("phase2-negative-{index}.php"));
+        fs::write(&source_path, source).expect("write negative source");
+        let output = phc()
+            .arg("--emit-qbe")
+            .arg(&source_path)
+            .output()
+            .expect("run phc");
+        assert!(
+            !output.status.success(),
+            "{description} unexpectedly compiled:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
@@ -207,4 +433,194 @@ fn division_overflow_is_diagnosed() {
     let out = compile_and_run(&dir, &path, "overflow");
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(out.stderr, b"phc: integer division overflow\n");
+}
+
+#[test]
+fn lazy_branches_and_nullable_ownership() {
+    let dir = TestDir::new();
+    let path = dir.path("lazy.php");
+    fs::write(
+        &path,
+        r#"<?php
+ const TOTAL=BASE*2;
+ const BASE=21;
+ function nope(): int { return 1 / 0; }
+ function num(?int $x): ?int {return $x;}
+ function label(?string $x): ?string {return $x;}
+ function emptyList():array<int>{return [];}
+ $xs=emptyList();
+ $xs[]=42;
+ echo count($xs);
+ $xs=[];
+ echo count($xs);
+ echo num(0) ?? nope(),num(null) ?? num(7) ?? nope();
+ echo label(null) ?? ("hello" . "!");
+ echo match ("a"."b") {"xx","ab"=>TOTAL,default=>nope()};
+ echo true || nope() == 1, false && nope() == 1;
+ echo num(0) !== null, num(null) === null;
+ echo (-9223372036854775807 - 1) % -1;
+ "#,
+    )
+    .unwrap();
+    let out = compile_and_run(&dir, &path, "lazy");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1007hello!421110");
+}
+
+// Count live allocations in the generated module without changing production IL.
+// realloc only grows existing non-null array buffers.
+#[test]
+fn balanced_heap_and_stack_allocation() {
+    let dir = TestDir::new();
+    let path = dir.path("alloc.php");
+    fs::write(
+        &path,
+        r#"<?php
+ class Point {function __construct(public readonly int $x){}}
+ function point(int $x):int {$p=new Point($x);return $p->x;}
+ function maybe(?int $x):?int{return $x;}
+ for($i=0;$i<1000;$i++){
+   $s="item $i";
+   $m=[$s=>$s];
+   $m["item $i"]="new $i";
+   $v=$m[$s];
+   $a=[$s];
+   $a[]=$s . "!";
+   $x=maybe($i) ?? 0;
+ }
+ echo point(42);
+ "#,
+    )
+    .unwrap();
+    let output = phc().arg("--emit-qbe").arg(&path).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let il = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !il.split("function l $phc_fn_1")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap()
+            .contains("$calloc")
+    );
+    let mut il = il
+        .replace("call $calloc(", "call $tracked_alloc(")
+        .replace("call $free(", "call $tracked_free(")
+        .replace(
+            "    ret 0\n",
+            "    %live =l loadl $balance\n    %bad =w cnel %live, 0\n    ret %bad\n",
+        );
+    il.push_str(
+        r#"
+data $balance = { l 0 }
+function l $tracked_alloc(l %n, l %size) {
+@start
+    %a =l loadl $balance
+    %b =l add %a, 1
+    storel %b, $balance
+    %p =l call $calloc(l %n, l %size)
+    ret %p
+}
+function $tracked_free(l %p) {
+@start
+    %a =l loadl $balance
+    %b =l sub %a, 1
+    storel %b, $balance
+    call $free(l %p)
+    ret
+}
+"#,
+    );
+    let file = dir.path("test.ssa");
+    fs::write(&file, il).unwrap();
+    let asm = dir.path("test.s");
+    let exe = dir.path("test");
+    assert!(
+        Command::new(std::env::var("PHC_QBE").unwrap_or_else(|_| "qbe".into()))
+            .arg("-o")
+            .arg(&asm)
+            .arg(file)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("cc")
+            .arg("-o")
+            .arg(&exe)
+            .arg(asm)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = Command::new(exe).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"42");
+}
+
+#[test]
+fn result_and_generic_calls() {
+    let dir = TestDir::new();
+    let path = dir.path("result.php");
+    fs::write(
+        &path,
+        r#"<?php
+ function id<T>(T $value):T{return $value;}
+ function divide(int $n,int $d):Result<int,string>{
+    if ($d==0){return err<int,string>("zero");}
+    return ok<int,string>(id<int>($n/$d));
+ }
+ $good=divide(84,2);
+ $bad=divide(1,0);
+ echo $good->ok, $good->value ?? 0, $bad->error ?? "";
+ "#,
+    )
+    .unwrap();
+    let out = compile_and_run(&dir, &path, "result");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"142zero");
+}
+
+#[test]
+fn dynamic_map_growth_replacement_and_missing_keys() {
+    let dir = TestDir::new();
+    let path = dir.path("map.php");
+    fs::write(
+        &path,
+        r#"<?php
+ function emptyMap():map<string,string>{return [];}
+ $m=emptyMap();
+ for($i=0;$i<30;$i++){ $m["key $i"]="item $i"; }
+ for($i=0;$i<30;$i++){ $m["key $i"]="other $i"; }
+ echo count($m), $m["key 21"];
+ echo $m["absent"];
+ "#,
+    )
+    .unwrap();
+    let out = compile_and_run(&dir, &path, "map");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(out.stdout, b"30other 21");
+    assert_eq!(out.stderr, b"phc: map key not found\n");
+}
+
+#[test]
+fn nullable_collection_layout_and_match_inference() {
+    let dir = TestDir::new();
+    let path = dir.path("nullable.php");
+    fs::write(
+        &path,
+        r#"<?php
+ function second(?array<bool> $bits):bool {
+     $values=$bits ?? [false,false];
+     return $values[1];
+ }
+ $maybe=match(1){1=>0,default=>null};
+ echo second([false,true]),second(null),$maybe ?? 99;
+ "#,
+    )
+    .unwrap();
+    let out = compile_and_run(&dir, &path, "nullable");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"10");
 }

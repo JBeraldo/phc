@@ -1,6 +1,10 @@
+use crate::hir::{Exit, Hir};
 mod layout;
+mod maps;
+mod operators;
 mod ownership;
 const ERRORS: &[(&str, &str)] = &[
+    ("missing", "map key not found"),
     ("oom", "out of memory"),
     ("bounds", "array index out of bounds"),
     ("division", "division by zero"),
@@ -25,8 +29,8 @@ struct CodeGenerator<'a> {
     temp: usize,
     label: usize,
     slots: BTreeMap<String, String>,
-    break_targets: Vec<String>,
-    continue_targets: Vec<String>,
+    hir: Hir<'a>,
+    stack: BTreeMap<String, usize>,
     locals: &'a BTreeMap<String, Type>,
 }
 
@@ -51,8 +55,8 @@ pub(crate) fn generate_qbe(checked: &CheckedProgram) -> Result<String, String> {
         temp: 0,
         label: 0,
         slots: BTreeMap::new(),
-        break_targets: Vec::new(),
-        continue_targets: Vec::new(),
+        hir: Hir::lower(checked),
+        stack: BTreeMap::new(),
         locals: &checked.main_locals,
     };
     generator.emit_data();
@@ -94,6 +98,12 @@ fn collect_strings(statements: &[Stmt], result: &mut BTreeSet<String>) {
                 collect_expr_strings(condition, result);
                 collect_strings(yes, result);
                 collect_strings(no, result);
+            }
+            StmtKind::For(i, c, s, b) => {
+                collect_strings(i, result);
+                collect_expr_strings(c, result);
+                collect_strings(s, result);
+                collect_strings(b, result);
             }
             StmtKind::While(condition, body) => {
                 collect_expr_strings(condition, result);
@@ -141,7 +151,23 @@ fn collect_expr_strings(expression: &Expr, result: &mut BTreeSet<String>) {
         }
         ExprKind::Index(_, index) => collect_expr_strings(index, result),
         ExprKind::Count(value) | ExprKind::Unary(_, value) => collect_expr_strings(value, result),
-        ExprKind::Binary(left, _, right) => {
+        ExprKind::Match(x, arms, d) => {
+            collect_expr_strings(x, result);
+            for (keys, value) in arms {
+                for k in keys {
+                    collect_expr_strings(k, result);
+                }
+                collect_expr_strings(value, result);
+            }
+            collect_expr_strings(d, result);
+        }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                collect_expr_strings(k, result);
+                collect_expr_strings(v, result);
+            }
+        }
+        ExprKind::Lookup(left, right) | ExprKind::Binary(left, _, right) => {
             collect_expr_strings(left, result);
             collect_expr_strings(right, result);
         }
@@ -176,18 +202,18 @@ data $bools = { l $one, l 0, l $one, l 1 }
         self.output.push('\n');
     }
 
-    fn allocate_slots(&mut self, locals: &BTreeMap<String, Type>) {
+    fn allocate_slots(&mut self, id: usize, body: &[Stmt]) {
         self.slots.clear();
-        for (index, name) in locals.keys().enumerate() {
-            self.slots.insert(name.clone(), format!("%slot{index}"));
+        for (i, (name, _)) in self.hir.locals(id).enumerate() {
+            self.slots.insert(name.to_owned(), format!("%slot{i}"));
         }
+        self.stack = crate::escape::candidates(self.program, body);
     }
-
     fn emit_function(&mut self, index: usize, function: &Function) -> Result<(), String> {
         self.temp = 0;
         self.label = 0;
         self.locals = &self.checked.function_locals[index];
-        self.allocate_slots(self.locals);
+        self.allocate_slots(index, &function.body);
 
         let mut args = function
             .params
@@ -242,11 +268,7 @@ data $bools = { l $one, l 0, l $one, l 1 }
                 }
             }
         }
-        let terminated = self.emit_statements(&function.body, &function.return_type)?;
-        if !terminated {
-            self.cleanup();
-            self.output.push_str("    ret\n");
-        }
+        self.emit_body(index)?;
         self.output.push_str("}\n\n");
         Ok(())
     }
@@ -255,17 +277,13 @@ data $bools = { l $one, l 0, l $one, l 1 }
         self.temp = 0;
         self.label = 0;
         self.locals = &self.checked.main_locals;
-        self.allocate_slots(self.locals);
+        self.allocate_slots(self.program.functions.len(), &self.program.statements);
         self.output
             .push_str("export function w $main() {\n@start\n");
         for slot in self.slots.values() {
             let _ = writeln!(self.output, "    {slot} =l alloc8 8\n    storel 0, {slot}");
         }
-        let terminated = self.emit_statements(&self.program.statements, &Type::Void)?;
-        if !terminated {
-            self.cleanup();
-            self.output.push_str("    ret 0\n");
-        }
+        self.emit_body(self.program.functions.len())?;
         self.output.push_str("}\n");
         Ok(())
     }
@@ -282,177 +300,123 @@ data $bools = { l $one, l 0, l $one, l 1 }
         value
     }
 
-    fn emit_statements(&mut self, statements: &[Stmt], return_type: &Type) -> Result<bool, String> {
-        for statement in statements {
-            let terminated = match &statement.kind {
-                StmtKind::Assign(name, expression) => {
-                    let (value, ty) = self.emit_expression(expression)?;
-                    let slot = self
-                        .slots
-                        .get(name)
-                        .ok_or_else(|| format!("internal error: missing slot for '${name}'"))?
-                        .clone();
-                    self.clear(&slot, &ty);
-                    let _ = writeln!(self.output, "    store{} {value}, {slot}", ty.qbe());
-                    false
+    fn emit_body(&mut self, index: usize) -> Result<(), String> {
+        writeln!(self.output, "    jmp @bb0").unwrap();
+        for id in 0..self.hir.bodies[index].blocks.len() {
+            writeln!(self.output, "@bb{id}").unwrap();
+            for j in 0..self.hir.bodies[index].blocks[id].statements.len() {
+                let stmt = self.hir.bodies[index].blocks[id].statements[j];
+                self.simple(stmt)?;
+            }
+            match self.hir.bodies[index].blocks[id].exit {
+                Exit::Jump(to) => writeln!(self.output, "    jmp @bb{to}").unwrap(),
+                Exit::Branch(c, a, b) => {
+                    let (v, _) = self.emit_expression(c)?;
+                    writeln!(self.output, "    jnz {v}, @bb{a}, @bb{b}").unwrap();
                 }
-                StmtKind::IndexAssign(name, index, expression) => {
-                    let array_type = self
-                        .locals
-                        .get(name)
-                        .ok_or_else(|| format!("internal error: missing array type for '${name}'"))?
-                        .clone();
-                    let element_type = array_type
-                        .array_element()
-                        .ok_or_else(|| format!("internal error: '${name}' is not an array"))?;
-                    let array = self.instruction("l", format!("loadl {}", self.slots[name]));
-                    let idx = index
-                        .as_ref()
-                        .map(|i| self.emit_expression(i).map(|v| v.0))
-                        .transpose()?;
-                    let (value, _) = self.emit_expression(expression)?;
-                    let addr = self.element(&array, idx.as_deref(), &element_type);
-                    if idx.is_some() {
-                        self.clear(&addr, &element_type);
+                Exit::Return(Some(e)) => {
+                    let (v, _) = self.emit_expression(e)?;
+                    self.cleanup();
+                    writeln!(self.output, "    ret {v}").unwrap();
+                }
+                Exit::Return(None) | Exit::End => {
+                    self.cleanup();
+                    self.output
+                        .push_str(if index == self.program.functions.len() {
+                            "    ret 0\n"
+                        } else if self.program.functions[index].return_type == Type::Void {
+                            "    ret\n"
+                        } else {
+                            "    hlt\n"
+                        });
+                }
+            }
+        }
+        Ok(())
+    }
+    fn simple(&mut self, statement: &Stmt) -> Result<(), String> {
+        match &statement.kind {
+            StmtKind::Assign(name, expression) => {
+                let (value, ty) = if let Some(bytes) = self.stack.get(name)
+                    && let ExprKind::New(class, args) = &expression.kind
+                {
+                    let header = self.instruction("l", format!("alloc8 {}", bytes + 8));
+                    writeln!(self.output, "    storel -1, {header}").unwrap();
+                    let obj = self.instruction("l", format!("add {header}, 8"));
+                    if let Some(id) = expression.callee.get() {
+                        self.emit_call(*id, Some(obj.clone()), args)?;
                     }
-                    writeln!(
-                        self.output,
-                        "    store{} {value}, {addr}",
-                        element_type.qbe()
-                    )
-                    .unwrap();
-                    false
+                    (obj, Type::Class(class.clone()))
+                } else {
+                    self.emit_expression(expression)?
+                };
+                let slot = self
+                    .slots
+                    .get(name)
+                    .ok_or_else(|| format!("internal error: missing slot for '${name}'"))?
+                    .clone();
+                self.clear(&slot, &ty);
+                let _ = writeln!(self.output, "    store{} {value}, {slot}", ty.qbe());
+            }
+            StmtKind::IndexAssign(name, index, expression) => {
+                let array_type = self
+                    .locals
+                    .get(name)
+                    .ok_or_else(|| format!("internal error: missing array type for '${name}'"))?
+                    .clone();
+                let element_type = array_type
+                    .array_element()
+                    .ok_or_else(|| format!("internal error: '${name}' is not an array"))?;
+                let array = self.instruction("l", format!("loadl {}", self.slots[name]));
+                let idx = index
+                    .as_ref()
+                    .map(|i| self.emit_expression(i).map(|v| v.0))
+                    .transpose()?;
+                let (value, _) = self.emit_expression(expression)?;
+                if matches!(array_type, Type::Map(_)) {
+                    self.map_set(&array, idx.as_ref().unwrap(), &value, &element_type);
+                    return Ok(());
                 }
-                StmtKind::PropertyAssign(object, field, rhs) => {
-                    let (addr, ty, base, owner) = self.field_address(object, field)?;
-                    let (value, _) = self.emit_expression(rhs)?;
-                    self.clear(&addr, &ty);
-                    writeln!(self.output, "    store{} {value}, {addr}", ty.qbe()).unwrap();
-                    self.release(&base, &owner);
-                    false
+                let addr = self.element(&array, idx.as_deref(), &element_type);
+                if idx.is_some() {
+                    self.clear(&addr, &element_type);
                 }
-                StmtKind::Echo(expressions) => {
-                    for expression in expressions {
+                writeln!(
+                    self.output,
+                    "    store{} {value}, {addr}",
+                    element_type.qbe()
+                )
+                .unwrap();
+            }
+            StmtKind::PropertyAssign(object, field, rhs) => {
+                let (addr, ty, base, owner) = self.field_address(object, field)?;
+                let (value, _) = self.emit_expression(rhs)?;
+                self.clear(&addr, &ty);
+                writeln!(self.output, "    store{} {value}, {addr}", ty.qbe()).unwrap();
+                self.release(&base, &owner);
+            }
+            StmtKind::Echo(expressions) => {
+                for expression in expressions {
+                    if let ExprKind::Variable(n) = &expression.kind
+                        && self.locals[n] == Type::String
+                    {
+                        let v = self.instruction("l", format!("loadl {}", self.slots[n]));
+                        self.emit_echo(&v, Type::String);
+                    } else {
                         let (value, ty) = self.emit_expression(expression)?;
                         self.emit_echo(&value, ty.clone());
                         self.release(&value, &ty);
                     }
-                    false
                 }
-                StmtKind::Return(value) => {
-                    if let Some(expression) = value {
-                        let (value, _) = self.emit_expression(expression)?;
-                        self.cleanup();
-                        let _ = writeln!(self.output, "    ret {value}");
-                    } else if *return_type == Type::Void {
-                        self.cleanup();
-                        self.output.push_str("    ret\n");
-                    } else {
-                        return Err("internal error: valueless return in non-void function".into());
-                    }
-                    true
-                }
-                StmtKind::Expr(expression) => {
-                    let (v, t) = self.emit_expression(expression)?;
-                    self.release(&v, &t);
-                    false
-                }
-                StmtKind::If(condition, then_body, else_body) => {
-                    self.emit_if(condition, then_body, else_body, return_type)?
-                }
-                StmtKind::While(condition, body) => {
-                    self.emit_while(condition, body, return_type)?
-                }
-                StmtKind::Break => {
-                    let target = self
-                        .break_targets
-                        .last()
-                        .ok_or_else(|| "internal error: break outside loop".to_string())?
-                        .clone();
-                    let _ = writeln!(self.output, "    jmp {target}");
-                    true
-                }
-                StmtKind::Continue => {
-                    let target = self
-                        .continue_targets
-                        .last()
-                        .ok_or_else(|| "internal error: continue outside loop".to_string())?
-                        .clone();
-                    let _ = writeln!(self.output, "    jmp {target}");
-                    true
-                }
-            };
-            if terminated {
-                return Ok(true);
             }
-        }
-        Ok(false)
-    }
-
-    fn emit_while(
-        &mut self,
-        condition: &Expr,
-        body: &[Stmt],
-        return_type: &Type,
-    ) -> Result<bool, String> {
-        let start = self.fresh_label("while_start");
-        let loop_body = self.fresh_label("while_body");
-        let end = self.fresh_label("while_end");
-        let _ = writeln!(self.output, "    jmp {start}");
-        let _ = writeln!(self.output, "{start}");
-        let (condition, _) = self.emit_expression(condition)?;
-        let _ = writeln!(self.output, "    jnz {condition}, {loop_body}, {end}");
-        let _ = writeln!(self.output, "{loop_body}");
-        self.break_targets.push(end.clone());
-        self.continue_targets.push(start.clone());
-        let terminated = self.emit_statements(body, return_type)?;
-        self.break_targets.pop();
-        self.continue_targets.pop();
-        if !terminated {
-            let _ = writeln!(self.output, "    jmp {start}");
-        }
-        let _ = writeln!(self.output, "{end}");
-        Ok(false)
-    }
-
-    fn emit_if(
-        &mut self,
-        condition: &Expr,
-        yes: &[Stmt],
-        no: &[Stmt],
-        return_type: &Type,
-    ) -> Result<bool, String> {
-        let (condition, _) = self.emit_expression(condition)?;
-        let yes_label = self.fresh_label("if_yes");
-        let join_label = self.fresh_label("if_end");
-        let no_label = if no.is_empty() {
-            join_label.clone()
-        } else {
-            self.fresh_label("if_no")
-        };
-        let _ = writeln!(self.output, "    jnz {condition}, {yes_label}, {no_label}");
-        let _ = writeln!(self.output, "{yes_label}");
-        let yes_terminated = self.emit_statements(yes, return_type)?;
-        if !yes_terminated {
-            let _ = writeln!(self.output, "    jmp {join_label}");
-        }
-        if !no.is_empty() {
-            let _ = writeln!(self.output, "{no_label}");
-            let no_terminated = self.emit_statements(no, return_type)?;
-            if !no_terminated {
-                let _ = writeln!(self.output, "    jmp {join_label}");
+            StmtKind::Expr(expression) => {
+                let (v, t) = self.emit_expression(expression)?;
+                self.release(&v, &t);
             }
-            if yes_terminated && no_terminated {
-                return Ok(true);
-            }
-        } else {
-            let _ = writeln!(self.output, "{join_label}");
-            return Ok(false);
+            _ => unreachable!("control flow already lowered"),
         }
-        let _ = writeln!(self.output, "{join_label}");
-        Ok(false)
+        Ok(())
     }
-
     fn field_address(
         &mut self,
         object: &Expr,
@@ -497,6 +461,25 @@ data $bools = { l $one, l 0, l $one, l 1 }
         self.instruction("l", format!("add $phc_str_{}, 8", self.string_ids[text]))
     }
     fn emit_expression(&mut self, expression: &Expr) -> Result<(String, Type), String> {
+        let (v, t) = self.raw_expression(expression)?;
+        if let Some(out) = expression.ty.get() {
+            Ok(self.widen(v, t, out))
+        } else {
+            Ok((v, t))
+        }
+    }
+    fn widen(&mut self, v: String, t: Type, out: &Type) -> (String, Type) {
+        if matches!(out, Type::Nullable(_)) && &t != out {
+            if matches!(t, Type::Bool | Type::Int | Type::Enum(_)) {
+                let ptr = self.managed(8);
+                writeln!(self.output, "    store{} {v}, {ptr}", t.qbe()).unwrap();
+                return (ptr, out.clone());
+            }
+            return (v, out.clone());
+        }
+        (v, t)
+    }
+    fn raw_expression(&mut self, expression: &Expr) -> Result<(String, Type), String> {
         match &expression.kind {
             ExprKind::Integer(value) => Ok((value.to_string(), Type::Int)),
             ExprKind::Bool(value) => Ok((if *value { "1" } else { "0" }.into(), Type::Bool)),
@@ -528,16 +511,39 @@ data $bools = { l $one, l 0, l $one, l 1 }
                 }
                 Ok((result, Type::String))
             }
+            ExprKind::EnumCase(name, case) => {
+                let ordinal = self.program.enums[name]
+                    .iter()
+                    .position(|v| v == case)
+                    .unwrap();
+                Ok((ordinal.to_string(), Type::Enum(name.clone())))
+            }
+            ExprKind::Map(entries) => {
+                let ty = expression.ty.get().unwrap().clone();
+                let map = self.map_new();
+                for (key, value) in entries {
+                    let (k, _) = self.emit_expression(key)?;
+                    let (v, t) = self.emit_expression(value)?;
+                    self.map_set(&map, &k, &v, &t);
+                }
+                Ok((map, ty))
+            }
             ExprKind::Array(values) => {
+                let ty = match expression.ty.get().unwrap() {
+                    Type::Nullable(t) => *t.clone(),
+                    t => t.clone(),
+                };
+                if matches!(ty, Type::Map(_)) {
+                    return Ok((self.map_new(), ty));
+                }
                 let array = self.managed(24);
                 let n = values.len();
-                let ty = expression.ty.get().unwrap().clone();
                 let width = if ty.array_element() == Some(Type::Bool) {
                     4
                 } else {
                     8
                 };
-                let data = self.allocate(n * width);
+                let data = self.allocate(n.max(1) * width);
                 writeln!(self.output, "    storel {data}, {array}").unwrap();
                 for off in [8, 16] {
                     let addr = self.instruction("l", format!("add {array}, {off}"));
@@ -577,28 +583,34 @@ data $bools = { l $one, l 0, l $one, l 1 }
                 self.release(&array, &t);
                 Ok((len, Type::Int))
             }
-            ExprKind::Index(name, index) => {
-                let array_type = self
-                    .locals
-                    .get(name)
-                    .ok_or_else(|| format!("internal error: missing array type for '${name}'"))?
-                    .clone();
-                let element_type = array_type
-                    .array_element()
-                    .ok_or_else(|| format!("internal error: '${name}' is not an array"))?;
-                let array = self.instruction("l", format!("loadl {}", self.slots[name]));
-                let (index, _) = self.emit_expression(index)?;
-                let addr = self.element(&array, Some(&index), &element_type);
-                let temp = self.fresh_temp();
-                writeln!(
-                    self.output,
-                    "    {temp} ={} load{} {addr}",
-                    element_type.qbe(),
-                    element_type.qbe()
-                )
-                .unwrap();
-                self.retain(&temp, &element_type);
-                Ok((temp, element_type))
+            ExprKind::Index(_, index) | ExprKind::Lookup(_, index) => {
+                let (array, ty, owned) = match &expression.kind {
+                    ExprKind::Index(n, _) => (
+                        self.instruction("l", format!("loadl {}", self.slots[n])),
+                        self.locals[n].clone(),
+                        false,
+                    ),
+                    ExprKind::Lookup(base, _) => {
+                        let (v, t) = self.emit_expression(base)?;
+                        (v, t, true)
+                    }
+                    _ => unreachable!(),
+                };
+                let element = ty.array_element().unwrap();
+                let (key, _) = self.emit_expression(index)?;
+                let value = if matches!(ty, Type::Map(_)) {
+                    self.map_get(&array, &key, &element)
+                } else {
+                    let addr = self.element(&array, Some(&key), &element);
+                    let v =
+                        self.instruction(element.qbe(), format!("load{} {addr}", element.qbe()));
+                    self.retain(&v, &element);
+                    v
+                };
+                if owned {
+                    self.release(&array, &ty);
+                }
+                Ok((value, element))
             }
             ExprKind::Call(_, args) => {
                 self.emit_call(*expression.callee.get().unwrap(), None, args)
@@ -628,9 +640,10 @@ data $bools = { l $one, l 0, l $one, l 1 }
                 Ok((tmp, ty))
             }
             ExprKind::MethodCall(object, _, args) => {
-                let (obj, Type::Class(_)) = self.emit_expression(object)? else {
+                let (obj, ty) = self.emit_expression(object)?;
+                if !matches!(ty, Type::Class(_) | Type::Interface(..)) {
                     return Err("invalid receiver".into());
-                };
+                }
                 self.emit_call(*expression.callee.get().unwrap(), Some(obj), args)
             }
             ExprKind::Unary(operator, operand) => {
@@ -647,59 +660,41 @@ data $bools = { l $one, l 0, l $one, l 1 }
                     }
                 }
             }
-            ExprKind::Binary(left, operator, right) => {
-                let (left, _) = self.emit_expression(left)?;
-                let (right, _) = self.emit_expression(right)?;
-                let temp = self.fresh_temp();
-                match operator {
-                    BinaryOp::Add => {
-                        let _ = writeln!(self.output, "    {temp} =l add {left}, {right}");
-                        Ok((temp, Type::Int))
+            ExprKind::Binary(left, operator, right) => self.binary(left, *operator, right),
+            ExprKind::Null => Ok(("0".into(), Type::Null)),
+            ExprKind::Constant(_) => unreachable!("resolved before checking"),
+            ExprKind::Match(x, arms, default) => {
+                let (v, t) = self.emit_expression(x)?;
+                let result = self.fresh_temp();
+                let done = self.fresh_label("match_end");
+                let out = expression.ty.get().unwrap();
+                for (patterns, value) in arms {
+                    let hit = self.fresh_label("hit");
+                    let next = self.fresh_label("next_arm");
+                    for pat in patterns {
+                        let (p, pt) = self.emit_expression(pat)?;
+                        let eq = self.equal(&v, &t, &p, &pt);
+                        self.release(&p, &pt);
+                        let miss = self.fresh_label("miss");
+                        writeln!(self.output, "    jnz {eq}, {hit}, {miss}\n{miss}").unwrap();
                     }
-                    BinaryOp::Subtract => {
-                        let _ = writeln!(self.output, "    {temp} =l sub {left}, {right}");
-                        Ok((temp, Type::Int))
-                    }
-                    BinaryOp::Multiply => {
-                        let _ = writeln!(self.output, "    {temp} =l mul {left}, {right}");
-                        Ok((temp, Type::Int))
-                    }
-                    BinaryOp::Divide => {
-                        let valid = self.instruction("w", format!("cnel {right}, 0"));
-                        self.guard(valid, "division");
-                        let a = self.instruction("w", format!("cnel {left}, -9223372036854775808"));
-                        let b = self.instruction("w", format!("cnel {right}, -1"));
-                        let valid = self.instruction("w", format!("or {a}, {b}"));
-                        self.guard(valid, "overflow");
-                        let _ = writeln!(self.output, "    {temp} =l div {left}, {right}");
-                        Ok((temp, Type::Int))
-                    }
-                    BinaryOp::Equal => {
-                        let _ = writeln!(self.output, "    {temp} =w ceql {left}, {right}");
-                        Ok((temp, Type::Bool))
-                    }
-                    BinaryOp::NotEqual => {
-                        let _ = writeln!(self.output, "    {temp} =w cnel {left}, {right}");
-                        Ok((temp, Type::Bool))
-                    }
-                    BinaryOp::Less => {
-                        let _ = writeln!(self.output, "    {temp} =w csltl {left}, {right}");
-                        Ok((temp, Type::Bool))
-                    }
-                    BinaryOp::LessEqual => {
-                        let _ = writeln!(self.output, "    {temp} =w cslel {left}, {right}");
-                        Ok((temp, Type::Bool))
-                    }
-                    BinaryOp::Greater => {
-                        let _ = writeln!(self.output, "    {temp} =w csgtl {left}, {right}");
-                        Ok((temp, Type::Bool))
-                    }
-                    BinaryOp::GreaterEqual => {
-                        let _ = writeln!(self.output, "    {temp} =w csgel {left}, {right}");
-                        Ok((temp, Type::Bool))
-                    }
+                    writeln!(self.output, "    jmp {next}\n{hit}").unwrap();
+                    self.arm(value, &result, out)?;
+                    writeln!(self.output, "    jmp {done}\n{next}").unwrap();
                 }
+                self.arm(default, &result, out)?;
+                writeln!(self.output, "    jmp {done}\n{done}").unwrap();
+                self.release(&v, &t);
+                Ok((result, out.clone()))
             }
         }
+    }
+    fn arm(&mut self, e: &Expr, result: &str, out: &Type) -> Result<(), String> {
+        let (v, t) = self.emit_expression(e)?;
+        let (v, _) = self.widen(v, t, out);
+        if *out != Type::Void {
+            writeln!(self.output, "    {result} ={} copy {v}", out.qbe()).unwrap();
+        }
+        Ok(())
     }
 }

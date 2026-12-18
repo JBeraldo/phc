@@ -2,10 +2,15 @@ use crate::{
     ast::*,
     lexer::{Token, TokenKind},
 };
+use std::collections::{BTreeMap, HashMap};
+
 pub(crate) struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     namespace: String,
+    class_imports: HashMap<String, String>,
+    function_imports: HashMap<String, String>,
+    constant_imports: HashMap<String, String>,
 }
 
 impl Parser {
@@ -14,6 +19,9 @@ impl Parser {
             tokens,
             pos: 0,
             namespace: String::new(),
+            class_imports: HashMap::new(),
+            function_imports: HashMap::new(),
+            constant_imports: HashMap::new(),
         }
     }
     fn current(&self) -> &Token {
@@ -76,11 +84,28 @@ impl Parser {
         let mut functions = Vec::new();
         let mut classes = Vec::new();
         let mut statements = Vec::new();
+        let mut constants = Vec::new();
+        let mut enums = BTreeMap::new();
         while !matches!(self.current().kind, TokenKind::Eof) {
-            if self.eat_ident("namespace") {
+            if self.eat(TokenKind::Semicolon) {
+                continue;
+            } else if self.eat_ident("namespace") {
                 self.parse_namespace()?;
+            } else if self.eat_ident("use") {
+                self.parse_use()?;
+            } else if self.eat_ident("const") {
+                let (name, _) = self.identifier()?;
+                self.expect(TokenKind::Equal, "'=' after constant name")?;
+                let value = self.parse_expression(0)?;
+                self.expect(TokenKind::Semicolon, "';' after constant declaration")?;
+                constants.push((self.qualify_name(&name, false), value));
             } else if self.is_ident("class") {
                 classes.push(self.parse_class(&mut functions)?);
+            } else if self.is_ident("enum") {
+                let (name, cases) = self.parse_enum()?;
+                if enums.insert(name, cases).is_some() {
+                    return Err(self.error("duplicate enum declaration"));
+                }
             } else if self.is_ident("function") {
                 functions.push(self.parse_function()?);
             } else {
@@ -91,6 +116,8 @@ impl Parser {
             functions,
             classes,
             statements,
+            constants,
+            enums,
         })
     }
 
@@ -207,11 +234,39 @@ impl Parser {
         })
     }
 
+    fn parse_enum(&mut self) -> Result<(String, Vec<String>), String> {
+        self.advance();
+        let (local_name, _) = self.identifier()?;
+        let name = self.qualify_name(&local_name, false).to_ascii_lowercase();
+        self.expect(TokenKind::LBrace, "'{' after enum name")?;
+        let mut cases = Vec::new();
+        while !self.same_kind(&TokenKind::RBrace) {
+            if matches!(self.current().kind, TokenKind::Eof) {
+                return Err(self.error("expected '}' before end of enum"));
+            }
+            if !self.eat_ident("case") {
+                return Err(self.error("expected enum case"));
+            }
+            let (case, _) = self.identifier()?;
+            if cases.iter().any(|known| known == &case) {
+                return Err(self.error("duplicate enum case"));
+            }
+            cases.push(case);
+            self.expect(TokenKind::Semicolon, "';' after enum case")?;
+        }
+        self.advance();
+        Ok((name, cases))
+    }
+
     fn parse_type(&mut self, allow_void: bool) -> Result<Type, String> {
+        let nullable = self.eat(TokenKind::Question);
         let absolute = self.eat(TokenKind::Backslash);
         let (first, _) = self.identifier()?;
         let (name, _) = self.parse_qualified_tail(first)?;
         let builtin = !absolute && !name.contains('\\');
+        if nullable && builtin && name.eq_ignore_ascii_case("void") {
+            return Err(self.error("void cannot be nullable"));
+        }
         match (builtin, name.to_ascii_lowercase().as_str()) {
             (true, "int") => Ok(Type::Int),
             (true, "bool") => Ok(Type::Bool),
@@ -220,20 +275,38 @@ impl Parser {
                 self.expect(TokenKind::Less, "'<' after array")?;
                 let element = self.parse_type(false)?;
                 self.expect(TokenKind::Greater, "'>' after array element type")?;
-                Type::array_of(&element)
-                    .ok_or_else(|| self.error("arrays currently support scalar or class elements"))
+                Ok(Type::Array(Box::new(element)))
+            }
+            (true, "map") => {
+                self.expect(TokenKind::Less, "'<' after map")?;
+                if self.parse_type(false)? != Type::String {
+                    return Err(self.error("map keys must have type string"));
+                }
+                self.expect(TokenKind::Comma, "',' after map key type")?;
+                let value = self.parse_type(false)?;
+                self.expect(TokenKind::Greater, "'>' after map value type")?;
+                Ok(Type::Map(Box::new(value)))
             }
             (true, "void") if allow_void => Ok(Type::Void),
             (true, "void") => Err(self.error("parameters cannot have type void")),
             _ => Ok(Type::Class(
-                self.qualify_name(&name, absolute).to_ascii_lowercase(),
+                self.resolve_name(&name, absolute, &self.class_imports)
+                    .to_ascii_lowercase(),
             )),
         }
+        .map(|ty| {
+            if nullable {
+                Type::Nullable(Box::new(ty))
+            } else {
+                ty
+            }
+        })
     }
 
     fn parse_namespace(&mut self) -> Result<(), String> {
         if self.eat(TokenKind::Semicolon) {
             self.namespace.clear();
+            self.clear_imports();
             return Ok(());
         }
         let absolute = self.eat(TokenKind::Backslash);
@@ -244,7 +317,41 @@ impl Parser {
         let (name, _) = self.parse_qualified_tail(first)?;
         self.expect(TokenKind::Semicolon, "';' after namespace declaration")?;
         self.namespace = name;
+        self.clear_imports();
         Ok(())
+    }
+
+    fn parse_use(&mut self) -> Result<(), String> {
+        let kind = if self.eat_ident("function") {
+            1
+        } else if self.eat_ident("const") {
+            2
+        } else {
+            0
+        };
+        self.eat(TokenKind::Backslash);
+        let (first, _) = self.identifier()?;
+        let (name, _) = self.parse_qualified_tail(first)?;
+        let alias = if self.eat_ident("as") {
+            self.identifier()?.0
+        } else {
+            name.rsplit('\\').next().unwrap().to_string()
+        };
+        self.expect(TokenKind::Semicolon, "';' after use declaration")?;
+        match kind {
+            0 => self.class_imports.insert(alias.to_ascii_lowercase(), name),
+            1 => self
+                .function_imports
+                .insert(alias.to_ascii_lowercase(), name),
+            _ => self.constant_imports.insert(alias, name),
+        };
+        Ok(())
+    }
+
+    fn clear_imports(&mut self) {
+        self.class_imports.clear();
+        self.function_imports.clear();
+        self.constant_imports.clear();
     }
 
     fn parse_qualified_tail(&mut self, mut name: String) -> Result<(String, bool), String> {
@@ -262,6 +369,26 @@ impl Parser {
         } else {
             format!("{}\\{name}", self.namespace)
         }
+    }
+
+    fn resolve_name(
+        &self,
+        name: &str,
+        absolute: bool,
+        imports: &HashMap<String, String>,
+    ) -> String {
+        if absolute {
+            return name.to_string();
+        }
+        let mut parts = name.splitn(2, '\\');
+        let first = parts.next().unwrap();
+        if let Some(import) = imports.get(&first.to_ascii_lowercase()) {
+            return match parts.next() {
+                Some(rest) => format!("{import}\\{rest}"),
+                None => import.clone(),
+            };
+        }
+        self.qualify_name(name, false)
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -342,8 +469,14 @@ impl Parser {
             let condition = self.parse_expression(0)?;
             self.expect(TokenKind::RParen, "')' after the if condition")?;
             let then_body = self.parse_block()?;
-            let else_body = if self.eat_ident("else") {
-                self.parse_block()?
+            let else_body = if self.eat_ident("elseif") {
+                vec![self.parse_if_after_keyword()?]
+            } else if self.eat_ident("else") {
+                if self.eat_ident("if") {
+                    vec![self.parse_if_after_keyword()?]
+                } else {
+                    self.parse_block()?
+                }
             } else {
                 Vec::new()
             };
@@ -358,6 +491,8 @@ impl Parser {
             self.expect(TokenKind::RParen, "')' after the while condition")?;
             let body = self.parse_block()?;
             StmtKind::While(condition, body)
+        } else if self.eat_ident("for") {
+            self.parse_for()?
         } else if self.eat_ident("break") {
             self.expect(TokenKind::Semicolon, "';' after break")?;
             StmtKind::Break
@@ -379,11 +514,25 @@ impl Parser {
             }
             self.expect(TokenKind::Semicolon, "';' after echo")?;
             StmtKind::Echo(values)
+        } else if self.eat(TokenKind::PlusPlus) || self.eat(TokenKind::MinusMinus) {
+            let increment = matches!(self.tokens[self.pos - 1].kind, TokenKind::PlusPlus);
+            let target = self.expect(
+                TokenKind::Variable(String::new()),
+                "a variable after increment",
+            )?;
+            let TokenKind::Variable(name) = target.kind else {
+                unreachable!()
+            };
+            self.expect(TokenKind::Semicolon, "';' after increment")?;
+            StmtKind::Assign(
+                name.clone(),
+                self.updated_variable(name, increment, line, column),
+            )
         } else if matches!(self.current().kind, TokenKind::Variable(_)) {
             let target = self.parse_prefix()?;
-            if self.eat(TokenKind::PlusEqual) {
+            if let Some((operator, _)) = self.compound_operator() {
                 let ExprKind::Variable(ref name) = target.kind else {
-                    return Err(self.error("+= requires a local variable"));
+                    return Err(self.error("compound assignment requires a local variable"));
                 };
                 let name = name.clone();
                 let rhs = self.parse_expression(0)?;
@@ -395,8 +544,18 @@ impl Parser {
                         column,
                         ty: Default::default(),
                         callee: Default::default(),
-                        kind: ExprKind::Binary(Box::new(target), BinaryOp::Add, Box::new(rhs)),
+                        kind: ExprKind::Binary(Box::new(target), operator, Box::new(rhs)),
                     },
+                )
+            } else if self.eat(TokenKind::PlusPlus) || self.eat(TokenKind::MinusMinus) {
+                let increment = matches!(self.tokens[self.pos - 1].kind, TokenKind::PlusPlus);
+                self.expect(TokenKind::Semicolon, "';' after increment")?;
+                let ExprKind::Variable(name) = target.kind else {
+                    return Err(self.error("increment requires a local variable"));
+                };
+                StmtKind::Assign(
+                    name.clone(),
+                    self.updated_variable(name, increment, line, column),
                 )
             } else if self.eat(TokenKind::Equal) {
                 let value = self.parse_expression(0)?;
@@ -425,6 +584,173 @@ impl Parser {
         Ok(Stmt { kind, line, column })
     }
 
+    fn parse_if_after_keyword(&mut self) -> Result<Stmt, String> {
+        let line = self.current().line;
+        let column = self.current().column;
+        self.expect(TokenKind::LParen, "'(' after if")?;
+        let condition = self.parse_expression(0)?;
+        self.expect(TokenKind::RParen, "')' after the if condition")?;
+        let then_body = self.parse_block()?;
+        let else_body = if self.eat_ident("elseif") {
+            vec![self.parse_if_after_keyword()?]
+        } else if self.eat_ident("else") {
+            if self.eat_ident("if") {
+                vec![self.parse_if_after_keyword()?]
+            } else {
+                self.parse_block()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt {
+            kind: StmtKind::If(condition, then_body, else_body),
+            line,
+            column,
+        })
+    }
+
+    fn parse_for(&mut self) -> Result<StmtKind, String> {
+        self.expect(TokenKind::LParen, "'(' after for")?;
+        let init = if self.same_kind(&TokenKind::Semicolon) {
+            Vec::new()
+        } else {
+            vec![self.parse_for_clause()?]
+        };
+        self.expect(TokenKind::Semicolon, "';' after for initializer")?;
+        let condition = if self.same_kind(&TokenKind::Semicolon) {
+            self.bool_expr(true)
+        } else {
+            self.parse_expression(0)?
+        };
+        self.expect(TokenKind::Semicolon, "';' after for condition")?;
+        let step = if self.same_kind(&TokenKind::RParen) {
+            Vec::new()
+        } else {
+            vec![self.parse_for_clause()?]
+        };
+        self.expect(TokenKind::RParen, "')' after for clauses")?;
+        let body = self.parse_block()?;
+        Ok(StmtKind::For(init, condition, step, body))
+    }
+
+    fn parse_for_clause(&mut self) -> Result<Stmt, String> {
+        let line = self.current().line;
+        let column = self.current().column;
+        let kind = if self.eat(TokenKind::PlusPlus) || self.eat(TokenKind::MinusMinus) {
+            let increment = matches!(self.tokens[self.pos - 1].kind, TokenKind::PlusPlus);
+            let variable = self.expect(
+                TokenKind::Variable(String::new()),
+                "a variable after increment",
+            )?;
+            let TokenKind::Variable(name) = variable.kind else {
+                unreachable!()
+            };
+            StmtKind::Assign(
+                name.clone(),
+                self.updated_variable(name, increment, line, column),
+            )
+        } else if matches!(self.current().kind, TokenKind::Variable(_)) {
+            let target = self.parse_prefix()?;
+            if let Some((operator, _)) = self.compound_operator() {
+                let ExprKind::Variable(name) = target.kind.clone() else {
+                    return Err(self.error("compound assignment requires a local variable"));
+                };
+                let rhs = self.parse_expression(0)?;
+                StmtKind::Assign(name, self.binary_expr(target, operator, rhs, line, column))
+            } else if self.eat(TokenKind::Equal) {
+                let value = self.parse_expression(0)?;
+                let ExprKind::Variable(name) = target.kind else {
+                    return Err(self.error("invalid for initializer"));
+                };
+                StmtKind::Assign(name, value)
+            } else if self.eat(TokenKind::PlusPlus) || self.eat(TokenKind::MinusMinus) {
+                let increment = matches!(self.tokens[self.pos - 1].kind, TokenKind::PlusPlus);
+                let ExprKind::Variable(name) = target.kind else {
+                    return Err(self.error("increment requires a local variable"));
+                };
+                StmtKind::Assign(
+                    name.clone(),
+                    self.updated_variable(name, increment, line, column),
+                )
+            } else {
+                StmtKind::Expr(self.parse_expression_rest(target, 0)?)
+            }
+        } else {
+            StmtKind::Expr(self.parse_expression(0)?)
+        };
+        Ok(Stmt { kind, line, column })
+    }
+
+    fn bool_expr(&self, value: bool) -> Expr {
+        Expr {
+            kind: ExprKind::Bool(value),
+            line: self.current().line,
+            column: self.current().column,
+            ty: Default::default(),
+            callee: Default::default(),
+        }
+    }
+
+    fn binary_expr(
+        &self,
+        left: Expr,
+        operator: BinaryOp,
+        right: Expr,
+        line: usize,
+        column: usize,
+    ) -> Expr {
+        Expr {
+            kind: ExprKind::Binary(Box::new(left), operator, Box::new(right)),
+            line,
+            column,
+            ty: Default::default(),
+            callee: Default::default(),
+        }
+    }
+
+    fn updated_variable(&self, name: String, increment: bool, line: usize, column: usize) -> Expr {
+        self.binary_expr(
+            Expr {
+                kind: ExprKind::Variable(name),
+                line,
+                column,
+                ty: Default::default(),
+                callee: Default::default(),
+            },
+            if increment {
+                BinaryOp::Add
+            } else {
+                BinaryOp::Subtract
+            },
+            Expr {
+                kind: ExprKind::Integer(1),
+                line,
+                column,
+                ty: Default::default(),
+                callee: Default::default(),
+            },
+            line,
+            column,
+        )
+    }
+
+    fn compound_operator(&mut self) -> Option<(BinaryOp, bool)> {
+        let operator = match self.current().kind {
+            TokenKind::PlusEqual => BinaryOp::Add,
+            TokenKind::MinusEqual => BinaryOp::Subtract,
+            TokenKind::StarEqual => BinaryOp::Multiply,
+            TokenKind::SlashEqual => BinaryOp::Divide,
+            TokenKind::PercentEqual => BinaryOp::Modulo,
+            TokenKind::DotEqual => BinaryOp::Concat,
+            TokenKind::AndEqual => BinaryOp::And,
+            TokenKind::OrEqual => BinaryOp::Or,
+            TokenKind::QuestionQuestionEqual => BinaryOp::Coalesce,
+            _ => return None,
+        };
+        self.advance();
+        Some((operator, true))
+    }
+
     fn parse_expression(&mut self, min_precedence: u8) -> Result<Expr, String> {
         let left = self.parse_prefix()?;
         self.parse_expression_rest(left, min_precedence)
@@ -440,7 +766,8 @@ impl Parser {
                 break;
             }
             self.advance();
-            let right = self.parse_expression(precedence + 1)?;
+            let right = self
+                .parse_expression(precedence + u8::from(!matches!(operator, BinaryOp::Coalesce)))?;
             let line = left.line;
             let column = left.column;
             left = Expr {
@@ -456,16 +783,23 @@ impl Parser {
 
     fn current_binary_op(&self) -> Option<(BinaryOp, u8)> {
         Some(match self.current().kind {
-            TokenKind::EqualEqual => (BinaryOp::Equal, 1),
-            TokenKind::BangEqual => (BinaryOp::NotEqual, 1),
-            TokenKind::Less => (BinaryOp::Less, 2),
-            TokenKind::LessEqual => (BinaryOp::LessEqual, 2),
-            TokenKind::Greater => (BinaryOp::Greater, 2),
-            TokenKind::GreaterEqual => (BinaryOp::GreaterEqual, 2),
-            TokenKind::Plus => (BinaryOp::Add, 3),
-            TokenKind::Minus => (BinaryOp::Subtract, 3),
-            TokenKind::Star => (BinaryOp::Multiply, 4),
-            TokenKind::Slash => (BinaryOp::Divide, 4),
+            TokenKind::EqualEqual => (BinaryOp::Equal, 4),
+            TokenKind::BangEqual => (BinaryOp::NotEqual, 4),
+            TokenKind::StrictEqual => (BinaryOp::Equal, 4),
+            TokenKind::StrictBangEqual => (BinaryOp::NotEqual, 4),
+            TokenKind::OrOr => (BinaryOp::Or, 2),
+            TokenKind::QuestionQuestion => (BinaryOp::Coalesce, 1),
+            TokenKind::AndAnd => (BinaryOp::And, 3),
+            TokenKind::Less => (BinaryOp::Less, 5),
+            TokenKind::LessEqual => (BinaryOp::LessEqual, 5),
+            TokenKind::Greater => (BinaryOp::Greater, 5),
+            TokenKind::GreaterEqual => (BinaryOp::GreaterEqual, 5),
+            TokenKind::Dot => (BinaryOp::Concat, 6),
+            TokenKind::Plus => (BinaryOp::Add, 7),
+            TokenKind::Minus => (BinaryOp::Subtract, 7),
+            TokenKind::Star => (BinaryOp::Multiply, 8),
+            TokenKind::Slash => (BinaryOp::Divide, 8),
+            TokenKind::Percent => (BinaryOp::Modulo, 8),
             _ => return None,
         })
     }
@@ -476,28 +810,51 @@ impl Parser {
         let column = token.column;
         let kind = match token.kind {
             TokenKind::Integer(value) => ExprKind::Integer(value),
+            TokenKind::Ident(name) if name.eq_ignore_ascii_case("null") => ExprKind::Null,
             TokenKind::String(value) => ExprKind::String(value),
             TokenKind::Interpolated(parts) => ExprKind::Interpolated(parts),
             TokenKind::Variable(name) => return self.parse_variable_prefix(name, line, column),
             TokenKind::LBracket => {
-                let mut values = Vec::new();
-                if !self.same_kind(&TokenKind::RBracket) {
-                    loop {
-                        values.push(self.parse_expression(0)?);
-                        if !self.eat(TokenKind::Comma) {
-                            break;
+                let kind = if self.same_kind(&TokenKind::RBracket) {
+                    ExprKind::Array(Vec::new())
+                } else {
+                    let first = self.parse_expression(0)?;
+                    if self.eat(TokenKind::DoubleArrow) {
+                        let mut entries = vec![(first, self.parse_expression(0)?)];
+                        while self.eat(TokenKind::Comma) {
+                            if self.same_kind(&TokenKind::RBracket) {
+                                break;
+                            }
+                            let key = self.parse_expression(0)?;
+                            if !self.eat(TokenKind::DoubleArrow) {
+                                return Err(self.error("map literal entries require '=>'"));
+                            }
+                            entries.push((key, self.parse_expression(0)?));
                         }
-                        if self.same_kind(&TokenKind::RBracket) {
-                            break;
+                        ExprKind::Map(entries)
+                    } else {
+                        let mut values = vec![first];
+                        while self.eat(TokenKind::Comma) {
+                            if self.same_kind(&TokenKind::RBracket) {
+                                break;
+                            }
+                            let value = self.parse_expression(0)?;
+                            if self.same_kind(&TokenKind::DoubleArrow) {
+                                return Err(
+                                    self.error("array and map literal entries cannot be mixed")
+                                );
+                            }
+                            values.push(value);
                         }
+                        ExprKind::Array(values)
                     }
-                }
+                };
                 self.expect(TokenKind::RBracket, "']' after array literal")?;
-                ExprKind::Array(values)
+                kind
             }
-            TokenKind::Bang => ExprKind::Unary(UnaryOp::Not, Box::new(self.parse_expression(5)?)),
+            TokenKind::Bang => ExprKind::Unary(UnaryOp::Not, Box::new(self.parse_expression(9)?)),
             TokenKind::Minus => {
-                ExprKind::Unary(UnaryOp::Negate, Box::new(self.parse_expression(5)?))
+                ExprKind::Unary(UnaryOp::Negate, Box::new(self.parse_expression(9)?))
             }
             TokenKind::LParen => {
                 let expr = self.parse_expression(0)?;
@@ -511,25 +868,42 @@ impl Parser {
                 let (first, _) = self.identifier()?;
                 let (class_name, _) = self.parse_qualified_tail(first)?;
                 let class_name = self
-                    .qualify_name(&class_name, absolute)
+                    .resolve_name(&class_name, absolute, &self.class_imports)
                     .to_ascii_lowercase();
                 let args = self.parse_arguments()?;
                 ExprKind::New(class_name, args)
             }
+            TokenKind::Ident(name) if name.eq_ignore_ascii_case("match") => {
+                self.parse_match_expression()?
+            }
             TokenKind::Ident(name) => {
                 let (name, _) = self.parse_qualified_tail(name)?;
-                let name = if name.eq_ignore_ascii_case("count") {
-                    name
+                if self.eat(TokenKind::Colon) {
+                    self.expect(TokenKind::Colon, "second ':' in enum case")?;
+                    let (case, _) = self.identifier()?;
+                    ExprKind::EnumCase(
+                        self.resolve_name(&name, false, &self.class_imports)
+                            .to_ascii_lowercase(),
+                        case,
+                    )
                 } else {
-                    self.qualify_name(&name, false)
-                };
-                self.parse_call(name)?
+                    self.parse_call_or_constant(name, false)?
+                }
             }
             TokenKind::Backslash => {
                 let (first, _) = self.identifier()?;
                 let (name, _) = self.parse_qualified_tail(first)?;
-                let name = self.qualify_name(&name, true);
-                self.parse_call(name)?
+                if self.eat(TokenKind::Colon) {
+                    self.expect(TokenKind::Colon, "second ':' in enum case")?;
+                    let (case, _) = self.identifier()?;
+                    ExprKind::EnumCase(
+                        self.resolve_name(&name, true, &self.class_imports)
+                            .to_ascii_lowercase(),
+                        case,
+                    )
+                } else {
+                    self.parse_call_or_constant(name, true)?
+                }
             }
             other => {
                 return Err(format!(
@@ -546,6 +920,38 @@ impl Parser {
         })
     }
 
+    fn parse_match_expression(&mut self) -> Result<ExprKind, String> {
+        self.expect(TokenKind::LParen, "'(' after match")?;
+        let subject = self.parse_expression(0)?;
+        self.expect(TokenKind::RParen, "')' after match subject")?;
+        self.expect(TokenKind::LBrace, "'{' after match subject")?;
+        let mut arms = Vec::new();
+        let mut default = None;
+        while !self.same_kind(&TokenKind::RBrace) {
+            if self.eat_ident("default") {
+                if default.is_some() {
+                    return Err(self.error("duplicate match default"));
+                }
+                self.expect(TokenKind::DoubleArrow, "'=>' after default")?;
+                default = Some(self.parse_expression(0)?);
+            } else {
+                let mut patterns = vec![self.parse_expression(0)?];
+                while self.eat(TokenKind::Comma) {
+                    patterns.push(self.parse_expression(0)?);
+                }
+                self.expect(TokenKind::DoubleArrow, "'=>' after match condition")?;
+                let value = self.parse_expression(0)?;
+                arms.push((patterns, value));
+            }
+            if !self.eat(TokenKind::Comma) && !self.same_kind(&TokenKind::RBrace) {
+                return Err(self.error("expected ',' between match arms"));
+            }
+        }
+        self.advance();
+        let default = default.ok_or_else(|| self.error("match requires a default arm"))?;
+        Ok(ExprKind::Match(Box::new(subject), arms, Box::new(default)))
+    }
+
     fn parse_call(&mut self, name: String) -> Result<ExprKind, String> {
         let mut args = self.parse_arguments()?;
         if name.eq_ignore_ascii_case("count") {
@@ -555,6 +961,26 @@ impl Parser {
             return Ok(ExprKind::Count(Box::new(args.remove(0))));
         }
         Ok(ExprKind::Call(name, args))
+    }
+
+    fn parse_call_or_constant(&mut self, name: String, absolute: bool) -> Result<ExprKind, String> {
+        if self.same_kind(&TokenKind::LParen) {
+            let name = if name.eq_ignore_ascii_case("count") {
+                name
+            } else {
+                self.resolve_name(&name, absolute, &self.function_imports)
+            };
+            self.parse_call(name)
+        } else {
+            let resolved = if absolute {
+                name.clone()
+            } else if let Some(import) = self.constant_imports.get(&name) {
+                import.clone()
+            } else {
+                self.qualify_name(&name, false)
+            };
+            Ok(ExprKind::Constant(resolved))
+        }
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<Expr>, String> {
@@ -587,21 +1013,30 @@ impl Parser {
         };
         loop {
             if self.eat(TokenKind::LBracket) {
-                let name = match &expression.kind {
-                    ExprKind::Variable(name) => name.clone(),
-                    _ => {
-                        return Err(format!(
-                            "{line}:{column}: indexing a temporary value is unsupported"
-                        ));
-                    }
-                };
                 if self.eat(TokenKind::RBracket) {
+                    let ExprKind::Variable(name) = expression.kind else {
+                        return Err(format!(
+                            "{line}:{column}: appending requires a local variable"
+                        ));
+                    };
                     expression.kind = ExprKind::Append(name);
                     continue;
                 }
                 let index = self.parse_expression(0)?;
                 self.expect(TokenKind::RBracket, "']' after array index")?;
-                expression.kind = ExprKind::Index(name, Box::new(index));
+                expression.kind = match expression.kind {
+                    ExprKind::Variable(name) => ExprKind::Index(name, Box::new(index)),
+                    base => ExprKind::Lookup(
+                        Box::new(Expr {
+                            ty: Default::default(),
+                            callee: Default::default(),
+                            kind: base,
+                            line,
+                            column,
+                        }),
+                        Box::new(index),
+                    ),
+                };
             } else if self.eat(TokenKind::Arrow) {
                 let (member, _) = self.identifier()?;
                 if self.same_kind(&TokenKind::LParen) {
@@ -634,13 +1069,18 @@ impl Parser {
 mod tests {
     use super::Parser;
     use crate::{
-        ast::{Program, Type},
+        ast::{Expr, ExprKind, Program, StmtKind, Type},
         lexer::Lexer,
     };
 
     fn parse(source: &str) -> Program {
         let tokens = Lexer::new(source).tokenize().unwrap();
         Parser::new(tokens).parse_program().unwrap()
+    }
+
+    fn parse_result(source: &str) -> Result<Program, String> {
+        let tokens = Lexer::new(source).tokenize().unwrap();
+        Parser::new(tokens).parse_program()
     }
 
     #[test]
@@ -670,5 +1110,185 @@ mod tests {
         assert_eq!(function.params[0].1, Type::Class("integer".to_string()));
         assert_eq!(function.params[1].1, Type::Class("boolean".to_string()));
         assert_eq!(function.return_type, Type::Class("boolean".to_string()));
+    }
+
+    #[test]
+    fn parses_v02_expressions_constants_nullable_and_for() {
+        let program = parse(
+            "<?php
+            namespace Demo;
+            const LIMIT = 3;
+            function run(?int $value): ?int {
+                for ($i = 0; $i < LIMIT; $i++) {
+                    if ($i == 1) { continue; }
+                    $value ??= $i;
+                }
+                return match ($value) { null => 0, default => $value };
+            }",
+        );
+        assert_eq!(program.constants[0].0, "Demo\\LIMIT");
+        assert!(matches!(
+            program.functions[0].params[0].1,
+            Type::Nullable(_)
+        ));
+        assert!(matches!(
+            program.functions[0].return_type,
+            Type::Nullable(_)
+        ));
+        assert!(matches!(
+            program.functions[0].body[0].kind,
+            StmtKind::For(_, _, _, _)
+        ));
+        assert!(matches!(
+            program.functions[0].body[1].kind,
+            StmtKind::Return(Some(Expr {
+                kind: ExprKind::Match(_, _, _),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn resolves_class_function_and_constant_imports() {
+        let program = parse(
+            "<?php
+            namespace App;
+            use Vendor\\Package\\Thing as Thing;
+            use function Vendor\\Helpers\\make;
+            use const Vendor\\Limits\\MAX;
+            function run(Thing $value): Thing {
+                return make(MAX);
+            }",
+        );
+        assert_eq!(
+            program.functions[0].params[0].1,
+            Type::Class("vendor\\package\\thing".to_string())
+        );
+        assert_eq!(
+            program.functions[0].return_type,
+            Type::Class("vendor\\package\\thing".to_string())
+        );
+        let StmtKind::Return(Some(Expr {
+            kind: ExprKind::Call(name, args),
+            ..
+        })) = &program.functions[0].body[0].kind
+        else {
+            panic!("expected imported function and constant");
+        };
+        assert_eq!(name, "Vendor\\Helpers\\make");
+        assert!(matches!(
+            args.as_slice(),
+            [Expr {
+                kind: ExprKind::Constant(constant),
+                ..
+            }] if constant == "Vendor\\Limits\\MAX"
+        ));
+    }
+
+    #[test]
+    fn namespace_changes_reset_imports_and_absolute_names() {
+        let program = parse(
+            "<?php
+            namespace First;
+            use Vendor\\Thing;
+            namespace Second;
+            function run(Thing $value): \\Global\\Thing {
+                return \\Global\\make(Thing);
+            }",
+        );
+        assert_eq!(
+            program.functions[0].params[0].1,
+            Type::Class("second\\thing".to_string())
+        );
+        assert_eq!(
+            program.functions[0].return_type,
+            Type::Class("global\\thing".to_string())
+        );
+        let StmtKind::Return(Some(Expr {
+            kind: ExprKind::Call(name, args),
+            ..
+        })) = &program.functions[0].body[0].kind
+        else {
+            panic!("expected absolute function and constant");
+        };
+        assert_eq!(name, "Global\\make");
+        assert!(matches!(
+            args.as_slice(),
+            [Expr {
+                kind: ExprKind::Constant(constant),
+                ..
+            }] if constant == "Second\\Thing"
+        ));
+    }
+
+    #[test]
+    fn parses_enums_and_enum_cases() {
+        let program = parse(
+            "<?php namespace Demo; enum Color { case Red; case Blue; }
+             function pick(): Color { return Color::Red; }",
+        );
+        assert_eq!(
+            program.enums.get("demo\\color"),
+            Some(&vec!["Red".to_string(), "Blue".to_string()])
+        );
+        assert_eq!(
+            program.functions[0].return_type,
+            Type::Class("demo\\color".to_string())
+        );
+        assert!(matches!(
+            program.functions[0].body[0].kind,
+            StmtKind::Return(Some(Expr {
+                kind: ExprKind::EnumCase(ref name, ref case),
+                ..
+            })) if name == "demo\\color" && case == "Red"
+        ));
+    }
+
+    #[test]
+    fn parses_maps_and_nested_array_types() {
+        let program = parse(
+            "<?php function values(map<string, array<array<int>>> $values):
+             map<string, array<int>> { return [\"x\" => [[1]]]; }",
+        );
+        assert!(matches!(program.functions[0].params[0].1, Type::Map(_)));
+        assert!(matches!(
+            program.functions[0].body[0].kind,
+            StmtKind::Return(Some(Expr {
+                kind: ExprKind::Map(_),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn rejects_mixed_array_and_map_literals() {
+        assert!(
+            parse_result("<?php function values(): array<int> { return [1, \"x\" => 2]; }")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_chained_lookups_after_variables_and_properties() {
+        let program = parse(
+            "<?php function read(array<array<int>> $arr, Thing $obj): int {
+                echo $obj->values[1];
+                return $arr[0][1];
+            }",
+        );
+        assert!(matches!(
+            &program.functions[0].body[0].kind,
+            StmtKind::Echo(values) if matches!(
+                values.as_slice(),
+                [Expr { kind: ExprKind::Lookup(_, _), .. }]
+            )
+        ));
+        assert!(matches!(
+            program.functions[0].body[1].kind,
+            StmtKind::Return(Some(Expr {
+                kind: ExprKind::Lookup(_, _),
+                ..
+            }))
+        ));
     }
 }

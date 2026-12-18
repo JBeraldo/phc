@@ -20,4 +20,8 @@ jobs:
       - name: Test
         env:
           PHC_QBE: ${{ github.workspace }}/qbe/qbe
-        run: cargo test
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --all-features --locked -- -D warnings
+          cargo test --locked
+          cargo test --release --locked

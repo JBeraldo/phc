@@ -1,7 +1,14 @@
 mod ast;
 mod check;
+mod constants;
+mod escape;
+mod generics;
+mod hir;
+mod interfaces;
 mod lexer;
+mod optimize;
 mod parser;
+mod project;
 mod qbe;
 use check::check_program;
 use lexer::Lexer;
@@ -58,7 +65,7 @@ fn compile_to_binary(output_path: &Path, qbe_path: &str, il: &str) -> Result<(),
         ));
     }
 
-    let cc = Command::new("cc")
+    let cc = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()))
         .arg("-o")
         .arg(output_path)
         .arg(&asm_path)
@@ -79,7 +86,10 @@ fn canonical_path_for_comparison(path: &Path) -> Result<PathBuf, String> {
             .map_err(|error| format!("could not resolve '{}': {error}", path.display()));
     }
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
         .ok_or_else(|| format!("output path '{}' has no file name", path.display()))?;
@@ -119,19 +129,136 @@ fn refuse_source_overwrite(source_path: &Path, output_path: &Path) -> Result<(),
 
 fn compile_source(source: &str) -> Result<String, String> {
     let tokens = Lexer::new(source).tokenize()?;
-    let program = Parser::new(tokens).parse_program()?;
-    let checked = check_program(&program)?;
+    compile_tokens(tokens)
+}
+
+fn compile_files(paths: &[PathBuf]) -> Result<String, String> {
+    let mut units = Vec::new();
+    let mut tokens = Vec::new();
+    let mut offset = 0;
+    for path in paths {
+        let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut file = Lexer::new(&source)
+            .tokenize()
+            .map_err(|e| diagnostic(path, &source, &e))?;
+        if !tokens.is_empty() {
+            tokens.pop();
+            for kind in [
+                lexer::TokenKind::Ident("namespace".into()),
+                lexer::TokenKind::Semicolon,
+            ] {
+                tokens.push(lexer::Token {
+                    kind,
+                    line: offset + 1,
+                    column: 1,
+                });
+            }
+        }
+        for t in &mut file {
+            t.line += offset;
+        }
+        tokens.extend(file);
+        let lines = source.split('\n').count();
+        units.push((offset, path, source));
+        offset += lines;
+    }
+    if units.is_empty() {
+        return Err("no input files".into());
+    }
+    compile_tokens(tokens).map_err(|e| {
+        if let Some((n, rest)) = e.split_once(':')
+            && let Ok(n) = n.parse::<usize>()
+            && let Some((start, path, source)) = units.iter().rev().find(|(start, _, _)| *start < n)
+        {
+            return diagnostic(path, source, &format!("{}:{rest}", n - start));
+        }
+        e
+    })
+}
+fn compile_tokens(tokens: Vec<lexer::Token>) -> Result<String, String> {
+    let expanded = interfaces::expand(generics::expand(tokens)?)?;
+    let mut program = Parser::new(expanded.tokens).parse_program()?;
+    fn resolve_interface(
+        ty: &mut ast::Type,
+        interfaces: &std::collections::HashMap<String, ast::Type>,
+    ) {
+        match ty {
+            ast::Type::Class(name) => {
+                if let Some(interface) = interfaces.get(name.rsplit('\\').next().unwrap()) {
+                    *ty = interface.clone();
+                }
+            }
+            ast::Type::Array(inner) | ast::Type::Map(inner) | ast::Type::Nullable(inner) => {
+                resolve_interface(inner, interfaces)
+            }
+            _ => {}
+        }
+    }
+    for function in &mut program.functions {
+        for (_, ty) in &mut function.params {
+            resolve_interface(ty, &expanded.types);
+        }
+        resolve_interface(&mut function.return_type, &expanded.types);
+    }
+    for class in &mut program.classes {
+        for field in &mut class.fields {
+            resolve_interface(&mut field.ty, &expanded.types);
+        }
+    }
+    constants::resolve(&mut program)?;
+    let check::CheckedProgram {
+        function_locals,
+        classes,
+        main_locals,
+        ..
+    } = check_program(&program)?;
+    optimize::optimize(&mut program);
+    let checked = check::CheckedProgram {
+        program: &program,
+        function_locals,
+        classes,
+        main_locals,
+    };
     generate_qbe(&checked)
 }
 
+fn diagnostic(path: &Path, source: &str, error: &str) -> String {
+    let message = format!("{}:{error}", path.display());
+    let mut parts = error.split(':');
+    let Some(line) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+        return message;
+    };
+    let Some(column) = parts.next().and_then(|s| s.parse::<usize>().ok()) else {
+        return message;
+    };
+    let Some(text) = source.lines().nth(line.saturating_sub(1)) else {
+        return message;
+    };
+    let space: String = text
+        .chars()
+        .take(column.saturating_sub(1))
+        .map(|ch| if ch == '\t' { ch } else { ' ' })
+        .collect();
+    format!("{message}\n  | {text}\n  | {space}^")
+}
+
 fn usage() {
-    println!("Usage:\n  phc <source.php> [-o output]\n  phc --emit-qbe <source.php>\n  phc --help");
+    println!(
+        "Usage:\n  phc <source.php> [-o output]\n  phc --emit-qbe <source.php>\n  phc init [directory]\n  phc build|run [--release]\n  phc check|test|fmt\n  phc --help"
+    );
 }
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if args.is_empty()
+        || args
+            .first()
+            .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
         usage();
+        return Ok(());
+    }
+    if project::command(&args)? {
         return Ok(());
     }
     let emit_qbe = args[0] == "--emit-qbe";
@@ -140,8 +267,7 @@ fn run() -> Result<(), String> {
     let source_path = PathBuf::from(source_arg);
     let source = fs::read_to_string(&source_path)
         .map_err(|error| format!("could not read '{}': {error}", source_path.display()))?;
-    let il =
-        compile_source(&source).map_err(|error| format!("{}: {error}", source_path.display()))?;
+    let il = compile_source(&source).map_err(|error| diagnostic(&source_path, &source, &error))?;
     if emit_qbe {
         print!("{il}");
         return Ok(());

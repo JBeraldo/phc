@@ -6,7 +6,7 @@ pub(crate) struct Token {
     pub(crate) column: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TokenKind {
     Ident(String),
     Variable(String),
@@ -23,19 +23,38 @@ pub(crate) enum TokenKind {
     Colon,
     Semicolon,
     PlusEqual,
+    MinusEqual,
+    StarEqual,
+    SlashEqual,
+    PercentEqual,
+    DotEqual,
+    AndEqual,
+    OrEqual,
+    QuestionQuestionEqual,
     Plus,
+    PlusPlus,
     Minus,
+    MinusMinus,
     Star,
     Slash,
+    Percent,
+    Dot,
     Bang,
     Equal,
     EqualEqual,
+    StrictEqual,
     BangEqual,
+    StrictBangEqual,
+    AndAnd,
+    OrOr,
+    QuestionQuestion,
+    Question,
     Less,
     LessEqual,
     Greater,
     GreaterEqual,
     Arrow,
+    DoubleArrow,
     Backslash,
     Eof,
 }
@@ -439,7 +458,10 @@ impl Lexer {
                 }
                 '+' => {
                     self.advance();
-                    if self.peek(0) == Some('=') {
+                    if self.current() == Some('+') {
+                        self.advance();
+                        TokenKind::PlusPlus
+                    } else if self.current() == Some('=') {
                         self.advance();
                         TokenKind::PlusEqual
                     } else {
@@ -448,7 +470,13 @@ impl Lexer {
                 }
                 '-' => {
                     self.advance();
-                    if self.current() == Some('>') {
+                    if self.current() == Some('-') {
+                        self.advance();
+                        TokenKind::MinusMinus
+                    } else if self.current() == Some('=') {
+                        self.advance();
+                        TokenKind::MinusEqual
+                    } else if self.current() == Some('>') {
                         self.advance();
                         TokenKind::Arrow
                     } else {
@@ -457,11 +485,45 @@ impl Lexer {
                 }
                 '*' => {
                     self.advance();
-                    TokenKind::Star
+                    if self.current() == Some('=') {
+                        self.advance();
+                        TokenKind::StarEqual
+                    } else {
+                        TokenKind::Star
+                    }
                 }
                 '/' => {
                     self.advance();
-                    TokenKind::Slash
+                    if self.current() == Some('=') {
+                        self.advance();
+                        TokenKind::SlashEqual
+                    } else {
+                        TokenKind::Slash
+                    }
+                }
+                '%' => {
+                    self.advance();
+                    if self.current() == Some('=') {
+                        self.advance();
+                        TokenKind::PercentEqual
+                    } else {
+                        TokenKind::Percent
+                    }
+                }
+                '.' => {
+                    self.advance();
+                    if self.current() == Some('=') {
+                        self.advance();
+                        TokenKind::DotEqual
+                    } else {
+                        TokenKind::Dot
+                    }
+                }
+                '!' if self.peek(1) == Some('=') && self.peek(2) == Some('=') => {
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    TokenKind::StrictBangEqual
                 }
                 '!' if self.peek(1) == Some('=') => {
                     self.advance();
@@ -472,6 +534,12 @@ impl Lexer {
                     self.advance();
                     TokenKind::Bang
                 }
+                '=' if self.peek(1) == Some('=') && self.peek(2) == Some('=') => {
+                    self.advance();
+                    self.advance();
+                    self.advance();
+                    TokenKind::StrictEqual
+                }
                 '=' if self.peek(1) == Some('=') => {
                     self.advance();
                     self.advance();
@@ -479,7 +547,46 @@ impl Lexer {
                 }
                 '=' => {
                     self.advance();
-                    TokenKind::Equal
+                    if self.current() == Some('>') {
+                        self.advance();
+                        TokenKind::DoubleArrow
+                    } else {
+                        TokenKind::Equal
+                    }
+                }
+                '&' if self.peek(1) == Some('&') => {
+                    self.advance();
+                    self.advance();
+                    if self.current() == Some('=') {
+                        self.advance();
+                        TokenKind::AndEqual
+                    } else {
+                        TokenKind::AndAnd
+                    }
+                }
+                '|' if self.peek(1) == Some('|') => {
+                    self.advance();
+                    self.advance();
+                    if self.current() == Some('=') {
+                        self.advance();
+                        TokenKind::OrEqual
+                    } else {
+                        TokenKind::OrOr
+                    }
+                }
+                '?' if self.peek(1) == Some('?') => {
+                    self.advance();
+                    self.advance();
+                    if self.current() == Some('=') {
+                        self.advance();
+                        TokenKind::QuestionQuestionEqual
+                    } else {
+                        TokenKind::QuestionQuestion
+                    }
+                }
+                '?' => {
+                    self.advance();
+                    TokenKind::Question
                 }
                 '<' if self.peek(1) == Some('=') => {
                     self.advance();
@@ -616,5 +723,25 @@ mod tests {
         assert!(matches!(tokens[2], TokenKind::Integer(3)));
         assert!(Lexer::new("<?php 078").tokenize().is_err());
         assert!(Lexer::new("<?php 0b102").tokenize().is_err());
+    }
+
+    #[test]
+    fn v02_operators_are_longest_match_tokens() {
+        let tokens =
+            tokenize("<?php . % && || ?? == != === !== += -= *= /= %= .= &&= ||= ??= ++ -- => ?");
+        assert!(matches!(tokens[0], TokenKind::Dot));
+        assert!(matches!(tokens[1], TokenKind::Percent));
+        assert!(matches!(tokens[2], TokenKind::AndAnd));
+        assert!(matches!(tokens[3], TokenKind::OrOr));
+        assert!(matches!(tokens[4], TokenKind::QuestionQuestion));
+        assert!(matches!(tokens[5], TokenKind::EqualEqual));
+        assert!(matches!(tokens[6], TokenKind::BangEqual));
+        assert!(matches!(tokens[7], TokenKind::StrictEqual));
+        assert!(matches!(tokens[8], TokenKind::StrictBangEqual));
+        assert!(matches!(tokens[9], TokenKind::PlusEqual));
+        assert!(matches!(tokens[18], TokenKind::PlusPlus));
+        assert!(matches!(tokens[19], TokenKind::MinusMinus));
+        assert!(matches!(tokens[20], TokenKind::DoubleArrow));
+        assert!(matches!(tokens[21], TokenKind::Question));
     }
 }

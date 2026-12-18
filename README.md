@@ -23,9 +23,12 @@ do not include a custom C runtime.
 Strings are represented by a pointer and byte length; arrays by a pointer,
 length, and capacity. Objects use fixed layouts and direct method dispatch.
 The checker annotates the syntax tree with expression types and numeric call
-targets. The backend emits direct calls and reference counting in QBE.
+targets. Constant folding and dead-code elimination precede lowering into
+a typed control-flow graph with interned local symbols and types. QBE generation
+uses that graph for direct calls, branches, and reference counting. Simple
+non-escaping objects with scalar fields can use stack storage.
 Assignments release replaced values, and function exits release local references.
-String literals are static. Scalar-only object fields prevent reference cycles.
+String literals are static. The type checker rejects cyclic object layouts, including cycles through collections.
 Array literals allocate their backing storage once.
 
 Run `cargo test` with QBE and `cc` installed to exercise native binaries.
@@ -56,24 +59,23 @@ Other examples:
 ./target/release/phc examples/products.php -o products
 ```
 
+## Projects
+
+Use `phc init` to start a project, then `phc check`, `phc run`, `phc test`,
+`phc fmt`, or `phc build --release`. See [PROJECT.md](PROJECT.md) for the
+manifest, multi-file builds, and incremental caching.
+
 ## Supported language
 
-- `int`, `bool`, `string`, and `void` function types
-- Required parameter and return types
-- Locals whose type is inferred from their first assignment and fixed afterward
-- Integer arithmetic with `+`, `-`, `*`, and `/`, plus `+=` on locals. Division truncates toward zero and reports zero divisors and signed division overflow
-- Integer comparisons with `==`, `!=`, `<`, `<=`, `>`, and `>=`
-- Boolean negation with `!`
-- Functions and positional calls
-- `if` / `else`, `while`, `break`, `continue`, `return`, and `echo` with one
-  or more expressions
-- Semicolon-style namespaces and qualified function and class names
-- Classes with typed scalar properties, methods, object construction, and
-  property access; `__construct` may omit its return annotation
-- Homogeneous `array<int>`, `array<bool>`, `array<string>`, and `array<Product>` values, indexed
-  reads and writes, and append with `$items[]`
-- Variable interpolation in double-quoted strings (`$name` and `{$name}`)
-- PHP open and close tags, line comments, block comments, and string literals
+Read the [language guide](LANGUAGE.md) for runnable examples and type rules.
+
+- Typed parameters and returns, inferred locals, nullable types and `??`
+- Integer arithmetic, modulo, comparisons, compound assignments and local increments
+- String concatenation, interpolation, byte equality and boolean short-circuiting
+- `if`, `elseif`, `match`, `for`, `foreach`, `while`, `break`, `continue`, and `return`
+- Constants, namespaces and `use` imports for types, functions and constants
+- Classes, promoted readonly properties, enums and statically resolved interfaces
+- Explicit generic functions and classes, nested arrays, string-keyed maps and `Result<T,E>`
 
 The compiler rejects implicit conversions, use before assignment, mismatched
 assignments, non-boolean `if` conditions, and calls or returns with the wrong
@@ -85,7 +87,7 @@ Pass request data and shared state through typed parameters or explicitly passed
 objects instead.
 
 Arrays are homogeneous and mutable; assigning or passing an array shares the
-same underlying value. Empty array literals cannot infer an element type, so they are rejected.
+same underlying value. Empty array literals need an element type from context, such as a typed function parameter.
 `count($items)` reads the length. `foreach ($items as $item)` evaluates the
 array once and visits its initial index range. Replacements are visible and
 appends do not extend the iteration. Indexed reads and writes
@@ -93,12 +95,12 @@ require an existing index; out-of-range access terminates the program.
 
 Constructors must initialize all properties before returning or exposing `$this`.
 Promoted `public readonly` constructor parameters initialize immutable properties.
-Class properties support `int`, `bool`, and `string`. This subset has no
+Properties can hold scalars, objects, enums or collections. This subset has no
 inheritance, static members, or broader PHP object model. Interpolation accepts
 scalar local variables only; it does not support expressions or property access
 inside the string. Boolean interpolation follows PHP's scalar string form:
 `true` becomes `"1"` and `false` becomes `""`.
 
 This is an initial subset, not the PHP runtime. It does not implement implicit
-conversions or general PHP features such as inheritance, imports, or dynamic
+conversions or general PHP features such as inheritance, reflection, or dynamic
 values. String literals are UTF-8 and NUL bytes are not supported.

@@ -176,35 +176,9 @@ fn compile_files(paths: &[PathBuf]) -> Result<String, String> {
     })
 }
 fn compile_tokens(tokens: Vec<lexer::Token>) -> Result<String, String> {
-    let expanded = interfaces::expand(generics::expand(tokens)?)?;
-    let mut program = Parser::new(expanded.tokens).parse_program()?;
-    fn resolve_interface(
-        ty: &mut ast::Type,
-        interfaces: &std::collections::HashMap<String, ast::Type>,
-    ) {
-        match ty {
-            ast::Type::Class(name) => {
-                if let Some(interface) = interfaces.get(name.rsplit('\\').next().unwrap()) {
-                    *ty = interface.clone();
-                }
-            }
-            ast::Type::Array(inner) | ast::Type::Map(inner) | ast::Type::Nullable(inner) => {
-                resolve_interface(inner, interfaces)
-            }
-            _ => {}
-        }
-    }
-    for function in &mut program.functions {
-        for (_, ty) in &mut function.params {
-            resolve_interface(ty, &expanded.types);
-        }
-        resolve_interface(&mut function.return_type, &expanded.types);
-    }
-    for class in &mut program.classes {
-        for field in &mut class.fields {
-            resolve_interface(&mut field.ty, &expanded.types);
-        }
-    }
+    let mut program = Parser::new(tokens).parse_program()?;
+    generics::specialize(&mut program)?;
+    interfaces::resolve(&mut program)?;
     constants::resolve(&mut program)?;
     let check::CheckedProgram {
         function_locals,
@@ -304,6 +278,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::compile_source;
+
+    #[test]
+    fn incomplete_and_mutated_programs_return_output_or_a_diagnostic() {
+        // Exercise partial edits at every source boundary, including in strings
+        // and type applications. A change can still produce a valid program.
+        for source in [
+            include_str!("../examples/generics.php"),
+            include_str!("../examples/interfaces.php"),
+            include_str!("../tests/programs/ownership.php"),
+        ] {
+            for (pos, ch) in source.char_indices() {
+                let prefix = &source[..pos];
+                let deleted = format!("{prefix}{}", &source[pos + ch.len_utf8()..]);
+                for input in [prefix, &deleted] {
+                    match compile_source(input) {
+                        Ok(il) => assert!(il.contains("$main("), "{input}"),
+                        Err(message) => assert!(!message.is_empty(), "{input}"),
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn script_variables_are_not_visible_inside_functions() {

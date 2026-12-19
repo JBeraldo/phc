@@ -13,7 +13,7 @@ class Box<T> {
 }
 
 $number = id<int>(1);
-$box = new Box<int>(id<int>(2));
+$box = id<Box<int>>(new Box<int>(2));
 $items = [1, 2];
 $arrayBox = new Box<array<int>>($items);
 $ok = ok<int, string>($number);

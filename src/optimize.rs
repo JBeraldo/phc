@@ -133,6 +133,7 @@ fn fold_expr(expression: &mut Expr) {
         | ExprKind::String(_)
         | ExprKind::Variable(_)
         | ExprKind::Append(_) => {}
+        ExprKind::Generic(..) => unreachable!("unspecialized expression"),
         ExprKind::EnumCase(..) => (),
         ExprKind::Map(pairs) => {
             for (k, v) in pairs {
@@ -283,6 +284,7 @@ fn is_pure(expression: &Expr) -> bool {
         | ExprKind::String(_)
         | ExprKind::Variable(_)
         | ExprKind::Interpolated(_) => true,
+        ExprKind::Generic(..) => unreachable!("unspecialized expression"),
         ExprKind::Map(_) | ExprKind::Lookup(..) | ExprKind::EnumCase(..) => false,
         ExprKind::Array(values) => values.iter().all(is_pure),
         ExprKind::Count(value) | ExprKind::Unary(_, value) | ExprKind::Property(value, _) => {
@@ -391,6 +393,7 @@ mod tests {
     #[test]
     fn keeps_for_step_and_initializer_when_condition_is_false() {
         let mut program = Program {
+            interfaces: Vec::new(),
             enums: Default::default(),
             constants: Vec::new(),
             functions: Vec::new(),

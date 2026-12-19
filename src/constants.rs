@@ -71,58 +71,13 @@ impl Constants {
         self.values.insert(name.into(), value.clone());
         Ok(value)
     }
-    fn block(&mut self, body: &mut [Stmt]) -> Result<(), String> {
-        use StmtKind::*;
-        for stmt in body {
-            match &mut stmt.kind {
-                Assign(_, e) | Expr(e) | Return(Some(e)) => self.visit(e)?,
-                IndexAssign(_, i, e) => {
-                    if let Some(i) = i {
-                        self.visit(i)?;
-                    }
-                    self.visit(e)?;
-                }
-                PropertyAssign(o, _, e) => {
-                    self.visit(o)?;
-                    self.visit(e)?;
-                }
-                Echo(args) => self.list(args)?,
-                If(c, a, b) => {
-                    self.visit(c)?;
-                    self.block(a)?;
-                    self.block(b)?;
-                }
-                While(c, b) => {
-                    self.visit(c)?;
-                    self.block(b)?;
-                }
-                For(i, c, s, b) => {
-                    self.block(i)?;
-                    self.visit(c)?;
-                    self.block(s)?;
-                    self.block(b)?;
-                }
-                Return(None) | Break | Continue => (),
-            }
-        }
-        Ok(())
-    }
-    fn list(&mut self, args: &mut [Expr]) -> Result<(), String> {
-        for e in args {
-            self.visit(e)?;
-        }
-        Ok(())
-    }
+}
+impl VisitMut for Constants {
     fn visit(&mut self, e: &mut Expr) -> Result<(), String> {
         use ExprKind::*;
         match &mut e.kind {
+            Generic(..) => unreachable!("unspecialized expression"),
             Constant(name) => e.kind = self.lookup(name, e.line, e.column)?,
-            Array(a) | Call(_, a) | New(_, a) => self.list(a)?,
-            Count(x) | Index(_, x) | Property(x, _) | Unary(_, x) => self.visit(x)?,
-            MethodCall(x, _, args) => {
-                self.visit(x)?;
-                self.list(args)?;
-            }
             EnumCase(name, case) => {
                 if !self
                     .enums
@@ -135,26 +90,7 @@ impl Constants {
                     ));
                 }
             }
-            Map(entries) => {
-                for (k, v) in entries {
-                    self.visit(k)?;
-                    self.visit(v)?;
-                }
-            }
-            Lookup(a, b) | Binary(a, _, b) => {
-                self.visit(a)?;
-                self.visit(b)?;
-            }
-            Match(x, arms, d) => {
-                self.visit(x)?;
-                for (keys, v) in arms {
-                    self.list(keys)?;
-                    self.visit(v)?;
-                }
-                self.visit(d)?;
-            }
-            Integer(_) | Bool(_) | String(_) | Null | Variable(_) | Append(_) | Interpolated(_) => {
-            }
+            _ => self.children(e)?,
         }
         Ok(())
     }

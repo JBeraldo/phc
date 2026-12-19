@@ -6,22 +6,39 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - name: Build QBE
+      - name: Install QBE on macOS
+        if: runner.os == 'macOS'
+        run: brew install qbe
+      - name: Build QBE on Linux
+        if: runner.os == 'Linux'
         run: |
           curl -fsSL https://c9x.me/compile/release/qbe-1.2.tar.xz -o qbe.tar.xz
           echo "a6d50eb952525a234bf76ba151861f73b7a382ac952d985f2b9af1df5368225d  qbe.tar.xz" | sha256sum -c -
           mkdir qbe
           tar -xJf qbe.tar.xz -C qbe --strip-components=1
           make -C qbe
+          echo "PHC_QBE=$GITHUB_WORKSPACE/qbe/qbe" >> "$GITHUB_ENV"
       - name: Test
-        env:
-          PHC_QBE: ${{ github.workspace }}/qbe/qbe
         run: |
           cargo fmt --all -- --check
           cargo clippy --all-targets --all-features --locked -- -D warnings
           cargo test --locked
           cargo test --release --locked
+      - name: Compare generated programs with PHP and check native memory use
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y php-cli valgrind
+          cargo build --release --locked
+          python3 tools/conformance.py --seed "$GITHUB_RUN_ID" --rounds 20
+          target/release/phc tests/programs/ownership.php -o target/ownership
+          valgrind --leak-check=full --errors-for-leak-kinds=definite,indirect \
+            --error-exitcode=1 target/ownership

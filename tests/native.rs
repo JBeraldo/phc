@@ -624,3 +624,128 @@ fn nullable_collection_layout_and_match_inference() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"10");
 }
+
+#[test]
+fn generic_aliases_and_same_named_templates_keep_distinct_identities() {
+    let dir = TestDir::new();
+    let path = dir.path("identity.php");
+    fs::write(
+        &path,
+        r#"<?php
+namespace Library;
+class Box<T> { function __construct(public readonly T $value){} }
+function id<T>(T $value):T{return $value;}
+function id__int(int $value):int{return 99;}
+namespace A;
+class Item {function value():int{return 1;}}
+use Library\Box as Wrap;
+use function Library\id as grab;
+function read<T>(T $x):int{return $x->value();}
+$x = new Wrap<Item>(grab<Item>(new Item()));
+echo read<Item>($x->value), grab<int>(3), \Library\id__int(4);
+namespace B;
+class Item {function value():int{return 2;}}
+use Library\Box as Wrap;
+use function Library\id as grab;
+function read<T>(T $x):int{return 10+$x->value();}
+$y = new Wrap<Item>(grab<Item>(new Item()));
+echo read<Item>($y->value), \A\read<Item>($y->value);
+"#,
+    )
+    .unwrap();
+    let out = compile_and_run(&dir, &path, "identity");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"1399122");
+}
+
+#[test]
+fn specialized_interfaces_results_and_recursive_calls() {
+    let dir = TestDir::new();
+    let path = dir.path("combined.php");
+    fs::write(
+        &path,
+        r#"<?php
+interface Show { public function get():string; }
+class Box<T> implements Show {
+    function __construct(public readonly T $value){}
+    function get():T{return $this->value;}
+}
+function first<A,B>(A $a,B $b):A{return $a;}
+function repeat<T>(T $v,int $n):T{
+    if($n==0){return $v;}
+    return repeat<T>($v,$n-1);
+}
+function render(Show $v):string{return $v->get();}
+function choose<K,V>(map<K,V> $xs):V{return $xs["x"];}
+$i=7;
+$b=new Box<string>("item $i");
+$r=ok<Show,string>(first<Show,int>(repeat<Show>($b,5),0));
+echo render($r->value ?? $b),choose<string,int>(["x"=>8]);
+"#,
+    )
+    .unwrap();
+    let out = compile_and_run(&dir, &path, "combined");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"item 78");
+}
+
+#[test]
+fn specialized_values_survive_aliases_and_repeated_replacement() {
+    let dir = TestDir::new();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/ownership.php");
+    let out = compile_and_run(&dir, &path, "ownership");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"item 498/fallback 499/");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn integer_boundaries_and_reference_identity() {
+    let dir = TestDir::new();
+    let path = dir.path("semantics.php");
+    fs::write(
+        &path,
+        r#"<?php
+const MAX = 9223372036854775807;
+const MIN = MAX + 1;
+function arithmetic(int $x, int $y):void {
+    echo $x+1, "/", $y/-3, "/", $y%3, "/", ($x+1)%-1, "/";
+}
+arithmetic(MAX, -7);
+echo MIN, "/";
+class C {}
+$c = new C();
+$a = [1];
+$m = ["key"=>2];
+$alias = $a;
+echo $c === $c, $c !== new C(), $alias == $a, $a != [1], $m !== ["key"=>2];
+"#,
+    )
+    .unwrap();
+    let out = compile_and_run(&dir, &path, "semantics");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        out.stdout,
+        b"-9223372036854775808/2/-1/0/-9223372036854775808/11111"
+    );
+}
+
+#[test]
+fn type_parameters_in_constructors_and_enum_cases() {
+    let dir = TestDir::new();
+    let path = dir.path("factory.php");
+    fs::write(
+        &path,
+        r#"<?php
+enum Color {case Red; case Blue;}
+class Item {function value():int{return 7;}}
+function make<T>():T{return new T();}
+function red<T>():T{return T::Red;}
+echo make<Item>()->value(), red<Color>() === Color::Red;
+"#,
+    )
+    .unwrap();
+    let out = compile_and_run(&dir, &path, "factory");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"71");
+}

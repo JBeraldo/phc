@@ -132,3 +132,63 @@ fn formatter_preserves_symbolic_links() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn generic_declarations_and_arguments_resolve_in_their_own_files() {
+    let root = std::env::temp_dir().join(format!(
+        "phc-templates-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("phc.toml"),
+        "[project]\nname=\"app\"\nentry=\"main.php\"\nsources=[\"lib.php\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.php"),
+        r"<?php namespace App;
+use Lib\Box as Wrap;
+use function Lib\wrap as create;
+class Item {function get():int{return 2;}}
+function read(Result<Wrap<Item>,string> $r):int{
+    $box=$r->value ?? new Wrap<Item>(new Item());
+    return $box->item->get();
+}
+echo read(create<Item>(new Item()));
+",
+    )
+    .unwrap();
+    let lib = root.join("lib.php");
+    let source = r"<?php namespace Lib;
+class Item {function get():int{return 1;}}
+class Box<T>{function __construct(public readonly T $item){}}
+function wrap<T>(T $value):Result<Box<T>,string>{
+    echo (new Item())->get();
+    return ok<Box<T>,string>(new Box<T>($value));
+}";
+    fs::write(&lib, source).unwrap();
+    let run = |cmd: &str| {
+        Command::new(env!("CARGO_BIN_EXE_phc"))
+            .arg(cmd)
+            .current_dir(&root)
+            .output()
+            .unwrap()
+    };
+    let out = run("run");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"12");
+    fs::write(
+        &lib,
+        source.replace("new Box<T>($value)", "new Box<T>(false)"),
+    )
+    .unwrap();
+    let out = run("check");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("lib.php:6:"),
+        "{out:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}

@@ -22,7 +22,10 @@ do not include a custom C runtime.
 
 Strings are represented by a pointer and byte length; arrays by a pointer,
 length, and capacity. Objects use fixed layouts and direct method dispatch.
-The checker annotates the syntax tree with expression types and numeric call
+The parser preserves generic declarations and uses in the syntax tree.
+A work queue specializes functions and classes by qualified declaration
+and concrete argument types. The compiler then resolves interface contracts
+and constants. The checker annotates the tree with expression types and numeric call
 targets. Constant folding and dead-code elimination precede lowering into
 a typed control-flow graph with interned local symbols and types. QBE generation
 uses that graph for direct calls, branches, and reference counting. Simple
@@ -31,7 +34,37 @@ Assignments release replaced values, and function exits release local references
 String literals are static. The type checker rejects cyclic object layouts, including cycles through collections.
 Array literals allocate their backing storage once.
 
-Run `cargo test` with QBE and `cc` installed to exercise native binaries.
+## Checking correctness
+
+Run `cargo test --locked` and `cargo test --release --locked` with QBE
+and `cc` installed. Both suites compile and run native examples. CI runs
+them on Linux and macOS.
+
+For reproducible differential checks, install Python 3 and PHP 8 CLI and run
+
+```sh
+cargo build --release --locked
+python3 tools/conformance.py --seed 0 --rounds 100
+```
+
+Each seed compares 12 generated cases against PHP in the shared scalar
+subset. The phc variants also pass values through generic classes, arrays
+and results. PHP computes the expected values directly. The generator
+avoids integer overflow and PHP's different division and array semantics.
+It also checks that malformed and ill-typed programs produce diagnostics.
+Reproduce a failure with its printed seed and `--rounds 1`.
+
+The [ownership stress test](tests/programs/ownership.php) exercises
+replacement, aliasing, early returns and nullable payloads. Run it under
+Valgrind on Linux or `leaks` on macOS after building the compiler.
+
+```sh
+target/release/phc tests/programs/ownership.php -o target/ownership
+# Linux
+valgrind --leak-check=full --errors-for-leak-kinds=definite,indirect --error-exitcode=1 target/ownership
+# macOS
+leaks --atExit -- target/ownership
+```
 
 ## Compile and run
 

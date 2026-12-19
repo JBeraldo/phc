@@ -8,6 +8,7 @@ pub(crate) struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     namespace: String,
+    type_params: Vec<String>,
     class_imports: HashMap<String, String>,
     function_imports: HashMap<String, String>,
     constant_imports: HashMap<String, String>,
@@ -19,6 +20,7 @@ impl Parser {
             tokens,
             pos: 0,
             namespace: String::new(),
+            type_params: Vec::new(),
             class_imports: HashMap::new(),
             function_imports: HashMap::new(),
             constant_imports: HashMap::new(),
@@ -83,6 +85,7 @@ impl Parser {
     pub(crate) fn parse_program(&mut self) -> Result<Program, String> {
         let mut functions = Vec::new();
         let mut classes = Vec::new();
+        let mut interfaces = Vec::new();
         let mut statements = Vec::new();
         let mut constants = Vec::new();
         let mut enums = BTreeMap::new();
@@ -99,6 +102,8 @@ impl Parser {
                 let value = self.parse_expression(0)?;
                 self.expect(TokenKind::Semicolon, "';' after constant declaration")?;
                 constants.push((self.qualify_name(&name, false), value));
+            } else if self.is_ident("interface") {
+                interfaces.push(self.parse_interface()?);
             } else if self.is_ident("class") {
                 classes.push(self.parse_class(&mut functions)?);
             } else if self.is_ident("enum") {
@@ -113,6 +118,7 @@ impl Parser {
             }
         }
         Ok(Program {
+            interfaces,
             functions,
             classes,
             statements,
@@ -122,18 +128,30 @@ impl Parser {
     }
 
     fn parse_function(&mut self) -> Result<Function, String> {
-        self.parse_function_for(None, &mut Vec::new())
+        self.parse_function_for(None, &mut Vec::new(), false)
     }
 
     fn parse_function_for(
         &mut self,
         owner_class: Option<String>,
         fields: &mut Vec<ClassField>,
+        signature_only: bool,
     ) -> Result<Function, String> {
         let start = self.advance();
         let (name, _) = self.identifier()?;
         if owner_class.is_none() && name.eq_ignore_ascii_case("count") {
             return Err(self.error("count is reserved for arrays"));
+        }
+        if owner_class.is_some() && self.same_kind(&TokenKind::Less) {
+            return Err(self.error("generic methods are not supported"));
+        }
+        if owner_class.is_none() {
+            self.type_params = self.parse_type_params()?;
+            if !self.type_params.is_empty()
+                && (name.eq_ignore_ascii_case("ok") || name.eq_ignore_ascii_case("err"))
+            {
+                return Err(self.error("generic functions ok and err are reserved for Result"));
+            }
         }
         let name = if owner_class.is_none() {
             self.qualify_name(&name, false)
@@ -178,8 +196,19 @@ impl Parser {
             self.expect(TokenKind::Colon, "':' before the return type")?;
             self.parse_type(true)?
         };
-        let body = self.parse_block()?;
+        let body = if signature_only {
+            self.expect(TokenKind::Semicolon, "';' after interface method")?;
+            Vec::new()
+        } else {
+            self.parse_block()?
+        };
+        let type_params = if owner_class.is_none() {
+            std::mem::take(&mut self.type_params)
+        } else {
+            Vec::new()
+        };
         Ok(Function {
+            type_params,
             name,
             owner_class,
             params,
@@ -190,10 +219,117 @@ impl Parser {
         })
     }
 
+    fn parse_interface(&mut self) -> Result<InterfaceDecl, String> {
+        let start = self.advance();
+        let (local, _) = self.identifier()?;
+        let name = self.qualify_name(&local, false).to_ascii_lowercase();
+        self.expect(TokenKind::LBrace, "'{' after interface name")?;
+        let mut methods = Vec::new();
+        while !self.eat(TokenKind::RBrace) {
+            if !self.eat_ident("public") || !self.is_ident("function") {
+                return Err(self.error("expected a public interface method"));
+            }
+            let method = self.parse_function_for(Some(name.clone()), &mut Vec::new(), true)?;
+            if method.name.eq_ignore_ascii_case("__construct") {
+                return Err(self.error("interface constructors are not supported"));
+            }
+            methods.push(method);
+        }
+        Ok(InterfaceDecl {
+            name,
+            methods,
+            line: start.line,
+            column: start.column,
+        })
+    }
+
+    fn parse_type_params(&mut self) -> Result<Vec<String>, String> {
+        let mut params: Vec<String> = Vec::new();
+        if !self.eat(TokenKind::Less) {
+            return Ok(params);
+        }
+        loop {
+            let (name, token) = self.identifier()?;
+            if params.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                return Err(format!(
+                    "{}:{}: duplicate generic parameter '{name}'",
+                    token.line, token.column
+                ));
+            }
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "int" | "bool" | "string" | "void" | "array" | "map" | "null" | "result"
+            ) {
+                return Err(self.error("reserved type parameter name"));
+            }
+            params.push(name);
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::Greater, "'>' after type parameters")?;
+        Ok(params)
+    }
+
+    fn parse_type_args(&mut self) -> Result<Vec<Type>, String> {
+        self.expect(TokenKind::Less, "'<' before type arguments")?;
+        let mut args = vec![self.parse_type(false)?];
+        while self.eat(TokenKind::Comma) {
+            args.push(self.parse_type(false)?);
+        }
+        self.expect(TokenKind::Greater, "'>' after type arguments")?;
+        Ok(args)
+    }
+
+    fn named_type(&mut self, name: &str, absolute: bool) -> Result<Type, String> {
+        if !absolute && self.type_params.iter().any(|p| p == name) {
+            return Ok(Type::Parameter(name.into()));
+        }
+        let resolved = self
+            .resolve_name(name, absolute, &self.class_imports)
+            .to_ascii_lowercase();
+        if self.same_kind(&TokenKind::Less) {
+            let base = if name.eq_ignore_ascii_case("result") {
+                TypeConstructor::Result
+            } else {
+                TypeConstructor::Class(resolved)
+            };
+            let token = self.current().clone();
+            let args = self.parse_type_args()?;
+            Ok(Type::Applied(Box::new(Application {
+                base,
+                args,
+                line: token.line,
+                column: token.column,
+            })))
+        } else {
+            Ok(Type::Class(resolved))
+        }
+    }
+
     fn parse_class(&mut self, functions: &mut Vec<Function>) -> Result<ClassDecl, String> {
         let start = self.advance();
         let (local_name, _) = self.identifier()?;
         let name = self.qualify_name(&local_name, false).to_ascii_lowercase();
+        self.type_params = self.parse_type_params()?;
+        if local_name.eq_ignore_ascii_case("result") && !self.type_params.is_empty() {
+            return Err(self.error("the generic type name Result is reserved"));
+        }
+        let mut implements = Vec::new();
+        if self.eat_ident("implements") {
+            loop {
+                let absolute = self.eat(TokenKind::Backslash);
+                let (first, _) = self.identifier()?;
+                let (interface, _) = self.parse_qualified_tail(first)?;
+                implements.push(
+                    self.resolve_name(&interface, absolute, &self.class_imports)
+                        .to_ascii_lowercase(),
+                );
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
         self.expect(TokenKind::LBrace, "'{' after class name")?;
         let mut fields = Vec::new();
         while !self.same_kind(&TokenKind::RBrace) {
@@ -204,7 +340,7 @@ impl Parser {
                 // Public is the only supported visibility modifier.
             }
             if self.is_ident("function") {
-                let method = self.parse_function_for(Some(name.clone()), &mut fields)?;
+                let method = self.parse_function_for(Some(name.clone()), &mut fields, false)?;
                 functions.push(method);
             } else {
                 let line = self.current().line;
@@ -227,6 +363,8 @@ impl Parser {
         }
         self.advance();
         Ok(ClassDecl {
+            type_params: std::mem::take(&mut self.type_params),
+            implements,
             name,
             fields,
             line: start.line,
@@ -278,21 +416,25 @@ impl Parser {
                 Ok(Type::Array(Box::new(element)))
             }
             (true, "map") => {
-                self.expect(TokenKind::Less, "'<' after map")?;
-                if self.parse_type(false)? != Type::String {
-                    return Err(self.error("map keys must have type string"));
-                }
+                let token = self.expect(TokenKind::Less, "'<' after map")?;
+                let key = self.parse_type(false)?;
                 self.expect(TokenKind::Comma, "',' after map key type")?;
                 let value = self.parse_type(false)?;
                 self.expect(TokenKind::Greater, "'>' after map value type")?;
-                Ok(Type::Map(Box::new(value)))
+                match key {
+                    Type::String => Ok(Type::Map(Box::new(value))),
+                    Type::Parameter(_) => Ok(Type::Applied(Box::new(Application {
+                        base: TypeConstructor::Map,
+                        args: vec![key, value],
+                        line: token.line,
+                        column: token.column,
+                    }))),
+                    _ => Err(self.error("map keys must have type string")),
+                }
             }
             (true, "void") if allow_void => Ok(Type::Void),
             (true, "void") => Err(self.error("parameters cannot have type void")),
-            _ => Ok(Type::Class(
-                self.resolve_name(&name, absolute, &self.class_imports)
-                    .to_ascii_lowercase(),
-            )),
+            _ => self.named_type(&name, absolute),
         }
         .map(|ty| {
             if nullable {
@@ -804,7 +946,7 @@ impl Parser {
         })
     }
 
-    fn parse_prefix(&mut self) -> Result<Expr, String> {
+    fn parse_primary(&mut self) -> Result<Expr, String> {
         let token = self.advance();
         let line = token.line;
         let column = token.column;
@@ -813,7 +955,7 @@ impl Parser {
             TokenKind::Ident(name) if name.eq_ignore_ascii_case("null") => ExprKind::Null,
             TokenKind::String(value) => ExprKind::String(value),
             TokenKind::Interpolated(parts) => ExprKind::Interpolated(parts),
-            TokenKind::Variable(name) => return self.parse_variable_prefix(name, line, column),
+            TokenKind::Variable(name) => ExprKind::Variable(name),
             TokenKind::LBracket => {
                 let kind = if self.same_kind(&TokenKind::RBracket) {
                     ExprKind::Array(Vec::new())
@@ -867,11 +1009,12 @@ impl Parser {
                 let absolute = self.eat(TokenKind::Backslash);
                 let (first, _) = self.identifier()?;
                 let (class_name, _) = self.parse_qualified_tail(first)?;
-                let class_name = self
-                    .resolve_name(&class_name, absolute, &self.class_imports)
-                    .to_ascii_lowercase();
+                let ty = self.named_type(&class_name, absolute)?;
                 let args = self.parse_arguments()?;
-                ExprKind::New(class_name, args)
+                match ty {
+                    Type::Class(name) => ExprKind::New(name, args),
+                    _ => ExprKind::Generic(GenericUse::Construct(ty), args),
+                }
             }
             TokenKind::Ident(name) if name.eq_ignore_ascii_case("match") => {
                 self.parse_match_expression()?
@@ -881,11 +1024,15 @@ impl Parser {
                 if self.eat(TokenKind::Colon) {
                     self.expect(TokenKind::Colon, "second ':' in enum case")?;
                     let (case, _) = self.identifier()?;
-                    ExprKind::EnumCase(
-                        self.resolve_name(&name, false, &self.class_imports)
-                            .to_ascii_lowercase(),
-                        case,
-                    )
+                    if self.type_params.contains(&name) {
+                        ExprKind::Generic(GenericUse::Case(Type::Parameter(name), case), Vec::new())
+                    } else {
+                        ExprKind::EnumCase(
+                            self.resolve_name(&name, false, &self.class_imports)
+                                .to_ascii_lowercase(),
+                            case,
+                        )
+                    }
                 } else {
                     self.parse_call_or_constant(name, false)?
                 }
@@ -964,6 +1111,26 @@ impl Parser {
     }
 
     fn parse_call_or_constant(&mut self, name: String, absolute: bool) -> Result<ExprKind, String> {
+        // A less-than comparison is still possible until we see the call parentheses.
+        if self.same_kind(&TokenKind::Less) {
+            let checkpoint = self.pos;
+            if let Ok(types) = self.parse_type_args()
+                && self.same_kind(&TokenKind::LParen)
+            {
+                let target = if name.eq_ignore_ascii_case("ok") || name.eq_ignore_ascii_case("err")
+                {
+                    GenericUse::Result(name.eq_ignore_ascii_case("ok"), types)
+                } else {
+                    GenericUse::Call(
+                        self.resolve_name(&name, absolute, &self.function_imports)
+                            .to_ascii_lowercase(),
+                        types,
+                    )
+                };
+                return Ok(ExprKind::Generic(target, self.parse_arguments()?));
+            }
+            self.pos = checkpoint;
+        }
         if self.same_kind(&TokenKind::LParen) {
             let name = if name.eq_ignore_ascii_case("count") {
                 name
@@ -998,19 +1165,9 @@ impl Parser {
         Ok(args)
     }
 
-    fn parse_variable_prefix(
-        &mut self,
-        name: String,
-        line: usize,
-        column: usize,
-    ) -> Result<Expr, String> {
-        let mut expression = Expr {
-            ty: Default::default(),
-            callee: Default::default(),
-            kind: ExprKind::Variable(name),
-            line,
-            column,
-        };
+    fn parse_prefix(&mut self) -> Result<Expr, String> {
+        let mut expression = self.parse_primary()?;
+        let (line, column) = (expression.line, expression.column);
         loop {
             if self.eat(TokenKind::LBracket) {
                 if self.eat(TokenKind::RBracket) {

@@ -44,17 +44,27 @@ Use `const LIMIT = 3;` to give a constant value a name.
 
 ## Expressions and control flow
 
-- Integer arithmetic supports `+`, `-`, `*`, `/`, and `%`. Division truncates
-  toward zero. Division by zero and signed division overflow stop the program.
-- Compare integers with `==`, `!=`, `<`, `<=`, `>`, or `>=`. Use `===` and
-  `!==` for strict equality and inequality, including on strings.
+- Integers are signed 64-bit values. Addition, subtraction, multiplication
+  and negation wrap on overflow. Division truncates toward zero. A nonzero
+  remainder has the dividend's sign. Dividing or taking a remainder by zero
+  stops the program. For the minimum integer and `-1`, division stops the
+  program and the remainder is zero. An evaluated arithmetic error in a
+  constant initializer is a compile error.
+- Ordering operators (`<`, `<=`, `>`, `>=`) require integers. Both `==` and
+  `===` compare compatible values without coercion. Both `!=` and `!==`
+  negate that comparison. Strings compare by bytes. Objects, arrays and
+  maps compare by identity, so two separate arrays with the same contents
+  compare unequal. Only `null` compares equal to `null`.
 - Conditions require a `bool`. Negate with `!`. The operators `&&` and `||`
   skip the right operand when the left operand determines the result.
 - Branch with `if`, `elseif`, and `else`. Loop with `while`, `for`, or
   `foreach`. Use `continue` to skip to the next iteration and `break` to exit.
 
-Use `match` to choose a value. Include a `default` arm even when you expect
-the other arms to cover every input.
+Arguments and ordinary binary operands evaluate from left to right.
+`match` evaluates its subject once and tests patterns in source order.
+Only the first matching arm's value executes. A required `default` arm
+runs when no pattern matches. The checker validates even skipped branches
+of `match`, `&&`, `||` and `??`.
 
 ```php
 <?php
@@ -109,6 +119,8 @@ elements leaves the number of iterations unchanged.
 ## Classes and named types
 
 Construct objects with `new` and access fields and methods with `->`.
+You can chain field access, method calls and indexing directly on returned
+values, as in `products()[0]->price`.
 A constructor must initialize all properties before returning or exposing
 `$this`. It may omit its return annotation. A promoted `public readonly`
 parameter declares and initializes a property that cannot be reassigned.
@@ -149,13 +161,24 @@ fields. This keeps reference counting deterministic.
 
 ## Generics and errors
 
-The compiler generates concrete functions and classes for explicit type
-arguments. Use up to 256 specializations per compilation. Keep templates
-and their uses in one namespace. Interface dispatch resolves to a single
-implementing class per interface at compile time.
-Generic declarations are supported at namespace scope. Generic methods are
-not supported. The compiler checks template syntax when it reads a declaration
-and checks types when it specializes the template.
+Declare type parameters on namespace-level functions and classes. Methods
+can use the enclosing class's parameters. A method cannot declare its own.
+Supply explicit type arguments at each use, including recursive calls.
+The parser checks every template's syntax. The compiler checks the body
+against each concrete set of type arguments when the template is used.
+
+Names inside a template use the namespace and imports at its declaration.
+Type arguments use those at the call site. For example, after
+`use Lib\Box as Wrap;`, `new Wrap<Item>($x)` uses the caller's `Item`.
+`use function` aliases also work with generic functions. Each distinct
+declaration and concrete argument list produces one specialization, reused
+across files, aliases and recursive calls. A compilation can create up to
+256 specializations, including built-in result types.
+
+An interface requires exactly one implementing class after specialization.
+Two distinct specializations implementing the same interface are ambiguous.
+Methods must match the declared parameter and return types. An interface
+reference exposes only its declared methods.
 
 ```php
 <?php
@@ -175,6 +198,8 @@ if ($result->ok) {
 ```
 
 The built-in result has readonly fields `ok`, `value`, and `error`. The
-inactive payload is null. Construct results with `ok<T,E>` or `err<T,E>`.
-Their payload must match the corresponding type argument. Handle errors
-explicitly before using the value.
+inactive payload is null. Both type arguments must be non-nullable.
+Construct results with `ok<T,E>` or `err<T,E>`. Their payload must match
+the corresponding type argument. The same pair of types denotes the same
+result across namespaces. The generic names `Result`, `ok` and `err` are
+reserved. Handle errors explicitly before using the value.

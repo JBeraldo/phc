@@ -481,6 +481,7 @@ data $bools = { l $one, l 0, l $one, l 1 }
     }
     fn raw_expression(&mut self, expression: &Expr) -> Result<(String, Type), String> {
         match &expression.kind {
+            ExprKind::Generic(..) => unreachable!("unspecialized expression"),
             ExprKind::Integer(value) => Ok((value.to_string(), Type::Int)),
             ExprKind::Bool(value) => Ok((if *value { "1" } else { "0" }.into(), Type::Bool)),
             ExprKind::String(value) => Ok((self.literal(value), Type::String)),

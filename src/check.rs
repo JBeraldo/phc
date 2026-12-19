@@ -323,7 +323,7 @@ fn validate_type(
 fn accepts(got: &Type, expected: &Type) -> bool {
     got == expected
         || matches!((got, expected), (Type::Class(class), Type::Interface(_, implementation, _)) if canonical(class) == canonical(implementation))
-        || matches!(expected, Type::Nullable(inner) if got == inner.as_ref() || *got == Type::Null)
+        || matches!(expected, Type::Nullable(inner) if *got == Type::Null || accepts(got, inner))
 }
 
 fn common_type(left: &Type, right: &Type) -> Option<Type> {
@@ -892,6 +892,7 @@ fn infer(
         Ok(())
     };
     match &expression.kind {
+        ExprKind::Generic(..) => fail("unspecialized expression".into()),
         ExprKind::Integer(_) => Ok(Type::Int),
         ExprKind::Bool(_) => Ok(Type::Bool),
         ExprKind::Null => Ok(Type::Null),
@@ -1304,7 +1305,7 @@ fn infer(
                 }
                 BinaryOp::Coalesce => match left_type {
                     Type::Null if right_type != Type::Void => Ok(right_type),
-                    Type::Nullable(inner) if right_type == *inner => Ok(right_type),
+                    Type::Nullable(inner) if accepts(&right_type, &inner) => Ok(*inner),
                     Type::Nullable(inner)
                         if right_type == Type::Null
                             || right_type == Type::Nullable(inner.clone()) =>

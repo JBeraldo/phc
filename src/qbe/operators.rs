@@ -22,10 +22,11 @@ impl CodeGenerator<'_> {
                 _ => v.clone(),
             };
             writeln!(self.output, "    jnz {test}, {keep}, {rhs}\n{keep}").unwrap();
-            let mut out = right.ty.get().unwrap().clone();
-            if out == Type::Null {
-                out = t.clone();
-            }
+            let out = match (&t, right.ty.get().unwrap()) {
+                (Type::Nullable(_), Type::Null | Type::Nullable(_)) => t.clone(),
+                (Type::Nullable(inner), _) => (**inner).clone(),
+                (_, rhs) => rhs.clone(),
+            };
             let value = if let Type::Nullable(inner) = &t
                 && out == **inner
                 && !inner.managed()
